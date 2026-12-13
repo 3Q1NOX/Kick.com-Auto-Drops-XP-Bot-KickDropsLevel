@@ -3,7 +3,7 @@
   const KC = (window.KickControl = window.KickControl || {});
 
   const API = 'https://web.kick.com/api/v1/gamification/user/level';
-  const REFRESH_MS = 10000;
+  const REFRESH_MS = 4000; // v1.3.121: 5→4 sn
   const HISTORY_KEY = 'kc_level_hud_history';
   const RATE_KEY = 'kc_level_rate_v1';
   const RATE_KEEP_MS = 45 * 60 * 1000; // sayfa yenilense / kanal değişse de hız bu süre içinde korunur
@@ -754,7 +754,7 @@
     applyDetailVisible();
     if (!state.timer) {
       try { update(true); } catch (_) {}
-      state.timer = setInterval(() => { try { update(false); } catch (_) {} }, REFRESH_MS);
+      state.timer = setInterval(() => { try { if (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground()) return; update(false); } catch (_) {} }, REFRESH_MS);
     } else {
       try { update(true); } catch (_) {}
     }
@@ -1086,7 +1086,18 @@
     if (!enabled()) {
       destroyHud();
       try {
-        if (typeof KC.elog === 'function') {
+        // v1.3.164: oturumda 1 log (kanal değişiminde sessionStorage)
+        let once = false;
+        try {
+          once = sessionStorage.getItem('kc_lvl_off_log') === '1';
+        } catch (_) {
+          once = !!window.__kcLevelHudOffLogged;
+        }
+        if (typeof KC.elog === 'function' && !once) {
+          try {
+            sessionStorage.setItem('kc_lvl_off_log', '1');
+          } catch (_) {}
+          window.__kcLevelHudOffLogged = true;
           KC.elog('info', 'level-hud', 'Level XP kapalı (panel+ring) — çalışmıyor');
         }
       } catch (_) {}
@@ -1107,7 +1118,7 @@
     } catch (_) {}
 
     update(true);
-    if (!state.timer) state.timer = setInterval(() => update(false), REFRESH_MS);
+    if (!state.timer) state.timer = setInterval(() => { if (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground()) return; update(false); }, REFRESH_MS);
     [1500, 4000, 8000].forEach((ms) => {
       setTimeout(() => {
         try {
@@ -1137,7 +1148,7 @@
         applyDetailVisible();
         if (!state.timer) {
           update(true);
-          state.timer = setInterval(() => update(false), REFRESH_MS);
+          state.timer = setInterval(() => { if (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground()) return; update(false); }, REFRESH_MS);
         }
       }
     } else {
@@ -1160,7 +1171,7 @@
       else {
         if (!state.timer) {
           update(true);
-          state.timer = setInterval(() => update(false), REFRESH_MS);
+          state.timer = setInterval(() => { if (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground()) return; update(false); }, REFRESH_MS);
         }
       }
       try { ensureProfileRing(); updateProfileRing(); } catch (_) {}
@@ -1177,6 +1188,48 @@
   }
 
   // Dashboard için ayrıntılı Level XP verisi
+  KC.flashLevelXp = function (delta, long) {
+    try { flashRing({ long: !!long }); } catch (_) {}
+    try { flashPanel(delta > 0 ? delta : 25); } catch (_) {}
+    try { flashDashboardLevel(delta > 0 ? delta : 25); } catch (_) {}
+  };
+  function flashDashboardLevel(delta) {
+    try {
+      const dash = document.getElementById('kc-dash');
+      if (!dash) return;
+      const sec = dash.querySelector('.kc-d-lvl');
+      if (sec) {
+        sec.classList.remove('kc-d-lvl-flash');
+        void sec.offsetWidth;
+        sec.classList.add('kc-d-lvl-flash');
+        setTimeout(() => { try { sec.classList.remove('kc-d-lvl-flash'); } catch (_) {} }, 2200);
+      }
+      const bar = dash.querySelector('.kc-d-lvl .kc-d-fill');
+      if (bar) {
+        bar.classList.remove('kc-d-bar-flash');
+        void bar.offsetWidth;
+        bar.classList.add('kc-d-bar-flash');
+        setTimeout(() => { try { bar.classList.remove('kc-d-bar-flash'); } catch (_) {} }, 2200);
+      }
+      if (delta > 0) {
+        const tip = document.createElement('div');
+        tip.className = 'kc-d-xp-tip';
+        tip.textContent = '+' + Math.round(delta) + ' XP';
+        dash.appendChild(tip);
+        setTimeout(() => { try { tip.classList.add('kc-d-xp-tip-out'); } catch (_) {} }, 30);
+        setTimeout(() => { try { tip.remove(); } catch (_) {} }, 2000);
+      }
+    } catch (_) {}
+  }
+  // XP artınca dashboard da parlasın
+  try {
+    const _fp = flashPanel;
+    flashPanel = function (delta) {
+      _fp(delta);
+      try { flashDashboardLevel(delta); } catch (_) {}
+    };
+  } catch (_) {}
+
   KC.getLevelXpDetail = () => {
     const den = state.progressXP + state.xpToNext;
     return {
@@ -1230,5 +1283,5 @@
       }
       updateProfileRing();
     } catch (_) {}
-  }, 3000);
+  }, 1500);
 })();

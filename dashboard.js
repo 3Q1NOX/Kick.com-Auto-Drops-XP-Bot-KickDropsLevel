@@ -13,23 +13,28 @@
   /* Drop ilerlemesi: seçili, tamamlanmamış kampanyalar — kampanya % + alınmamış her ödülün % */
   const bar = (pct, txt) => '<div class="kc-d-mini"><div class="kc-d-minifill" style="width:' + Math.max(0, Math.min(100, pct || 0)) + '%"></div></div>';
   function dropsHtml(D) {
-    if (!D || !D.campaigns) return '';
-    let list = D.campaigns.filter((c) => c.selected && !c.done);
-    if (!list.length) return '';
+    // Seçili yoksa da test düğmesi görünsün
+    let list = (D && D.campaigns) ? D.campaigns.filter((c) => c.selected && !c.done) : [];
     const out = ['<div class="kc-d-sec">Drop ilerlemesi</div>'];
-    list.slice(0, 3).forEach((c) => {
-      const op = c.overall == null ? null : c.overall;
-      out.push('<div class="kc-d-camp"><div class="kc-d-crow"><span class="kc-d-cname" title="' + esc(c.name) + '">' + esc(c.name) + '</span><b>' + (op == null ? '—' : op + '%') + '</b></div>' + bar(op) + '</div>');
-      const todo = (c.rewards || []).filter((r) => !r.claimed);
-      const doneN = (c.rewards || []).length - todo.length;
-      todo.slice(0, 4).forEach((r) => {
-        const p = r.pct == null ? (r.need > 0 ? 0 : null) : r.pct;
-        out.push('<div class="kc-d-rew"><div class="kc-d-crow"><span class="kc-d-rname" title="' + esc(r.name) + '">' + esc(r.name) + '</span><b>' + (p == null ? '—' : p + '%') + '</b></div>' + bar(p) + '</div>');
+    if (!list.length) {
+      out.push(line('Durum', 'Seçili aktif kampanya yok', 'warn'));
+    } else {
+      list.slice(0, 3).forEach((c) => {
+        const op = c.overall == null ? null : c.overall;
+        const idAttr = c.id != null ? ' data-camp-id="' + esc(String(c.id)) + '"' : '';
+        out.push('<div class="kc-d-camp"' + idAttr + '><div class="kc-d-crow"><span class="kc-d-cname" title="' + esc(c.name) + '">' + esc(c.name) + '</span><b>' + (op == null ? '—' : op + '%') + '</b></div>' + bar(op) + '</div>');
+        const todo = (c.rewards || []).filter((r) => !r.claimed);
+        const doneN = (c.rewards || []).length - todo.length;
+        todo.slice(0, 4).forEach((r) => {
+          const p = r.pct == null ? (r.need > 0 ? 0 : null) : r.pct;
+          out.push('<div class="kc-d-rew"><div class="kc-d-crow"><span class="kc-d-rname" title="' + esc(r.name) + '">' + esc(r.name) + '</span><b>' + (p == null ? '—' : p + '%') + '</b></div>' + bar(p) + '</div>');
+        });
+        if (todo.length > 4) out.push('<div class="kc-d-more">+' + (todo.length - 4) + ' ödül daha</div>');
+        if (doneN > 0) out.push('<div class="kc-d-more">' + doneN + '/' + (c.rewards || []).length + ' ödül alındı</div>');
       });
-      if (todo.length > 4) out.push('<div class="kc-d-more">+' + (todo.length - 4) + ' ödül daha</div>');
-      if (doneN > 0) out.push('<div class="kc-d-more">' + doneN + '/' + (c.rewards || []).length + ' ödül alındı</div>');
-    });
-    if (list.length > 3) out.push('<div class="kc-d-more">+' + (list.length - 3) + ' kampanya daha</div>');
+      if (list.length > 3) out.push('<div class="kc-d-more">+' + (list.length - 3) + ' kampanya daha</div>');
+    }
+    out.push('<div class="kc-d-btns kc-d-btns-mini"><button type="button" data-dact="dropflash" title="Drop ilerleme parlamasını test et">Drop parlama testi</button></div>');
     return '<div class="kc-d-details kc-d-drops">' + out.join('') + '</div>';
   }
 
@@ -63,7 +68,7 @@
       D.phase === 'nologin' ? ['Giriş yapılmamış', 'bad'] : D.phase === 'none' ? ['Bulunamadı', 'warn'] :
       claimed ? ['Bugünkü ödül alındı', 'ok'] : D.phase === 'progress' ? ['İzleme süresi bekleniyor', ''] : ['Kontrol ediliyor…', ''];
     out.push(line('Durum', st[0], st[1]));
-    if (!claimed && D.phase === 'progress' && D.remainingMin != null) out.push(line('Kalan izleme', '~' + D.remainingMin + ' dk'));
+    if (!claimed && D.phase === 'progress' && D.remainingMin != null) { out.push(line('Kalan izleme', D.remainingMin + ' dk')); out.push(line('Tahmini talep', hm(now + D.remainingMin * 60000), 'warn')); }
     const reset = claimed ? D.claimedUntil : D.endsAt;
     if (reset && reset > now) out.push(line('Sıfırlanma', hm(reset) + ' · ' + durTxt(reset - now)));
     if (D.reward) out.push(line('Çıkan', D.reward + (D.rarity ? ' (' + D.rarity + ')' : ''), 'ok'));
@@ -183,7 +188,18 @@
     }
     rows.push(line('Drops', safe(() => KC.getDropsStatus(), '—')));
     if (D && D.enabled && !D.controlling && D.reason && D.reason !== 'no-slug') rows.push(line('Neden', D.reason, 'warn'));
-    if (D) rows.push(line('Kampanya', D.selectedCount + ' seçili · ' + D.claimedThisSession + ' alındı'));
+    if (D) {
+      const sel = D.selectedCount || 0;
+      const got = D.claimedThisSession || 0;
+      rows.push(
+        line(
+          'Kampanya',
+          sel === 0
+            ? 'seçim yok' + (got ? ' · eklenti ' + got + ' aldı' : '')
+            : sel + ' seçili' + (got ? ' · eklenti ' + got + ' aldı' : '')
+        )
+      );
+    }
     let botTxt = String(safe(() => KC.getBotStatus(), '—'));
     if (slug) botTxt = botTxt.replace(new RegExp('\\s*[:·\\-]\\s*' + slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*$', 'i'), '');
     rows.push(line('Level bot', botTxt));
@@ -202,7 +218,12 @@
         line('Saatlik', L.xpPerHour > 0 ? num(Math.round(L.xpPerHour)) + ' XP/sa' : 'Ölçülüyor') +
         line('Tahmini', L.eta || '—') + line('Oturum', '+' + num(L.sessionGained) + ' XP');
     } else {
-      level = line('Level', L && L.error ? 'Alınamadı' : 'Bekleniyor…');
+      level = line(
+        'Level',
+        L && L.error
+          ? (!document.cookie.match(/session_token=/i) ? 'Giriş gerekli' : 'Alınamadı')
+          : 'Bekleniyor…'
+      );
     }
     if (S) {
       const nx = String(S.next || '').trim();
@@ -217,7 +238,7 @@
       (showSec('daily') ? dailyHtml() : '') +
       (showSec('bg') ? bgHtml() : '') +
       (showSec('err') ? errHtml() : '') +
-      (showSec('btns') ? '<div class="kc-d-btns"><button type="button" data-dact="fix">Düzelt</button><button type="button" data-dact="next">Sonraki</button><button type="button" data-dact="claim">Claim</button></div>' : '');
+      (showSec('btns') ? '<div class="kc-d-btns"><button type="button" data-dact="fix">Düzelt</button><button type="button" data-dact="next">Sonraki</button><button type="button" data-dact="claim">Claim</button><button type="button" data-dact="dropflash" title="Drop ilerleme parlamasını test et">Drop test</button></div>' : '');
   }
 
   let timer = 0, last = '';
@@ -240,7 +261,7 @@
   const STATE = {
     drops_enabled: 'drops_enabled', level_bot: 'level_bot', level_xp_hud: 'level_xp_hud',
     anti_stuck: 'anti_stuck', stall_guard: 'stall_guard', kick_adblock: 'kick_adblock',
-    click_to_pause: 'click_to_pause', fps_boost: 'fps_boost', dash: 'dash_open', keys_overlay: 'keys_overlay_open'
+    dash: 'dash_open', keys_overlay: 'keys_overlay_open'
   };
   const ON_BY_DEFAULT = ['anti_stuck', 'stall_guard', 'kick_adblock'];
   const isOn = (k) => {
@@ -297,6 +318,20 @@
       else if (a === 'fix') (KC.fixStreamNow || (() => {}))('dashboard düğmesi');
       else if (a === 'claim') KC.claimNow && KC.claimNow();
       else if (a === 'dailytest') { if (KC.dailyRingTest && !KC.dailyRingTest()) KC.elog && KC.elog('info', 'daily', 'Test için Kick\'in Günlük Ödül düğmesi sayfada görünmeli'); }
+      else if (a === 'dropflash') {
+        if (KC.flashDropProgress) KC.flashDropProgress({ delta: 1 });
+        else {
+          try {
+            const sec = document.querySelector('#kc-dash .kc-d-drops');
+            if (sec) {
+              sec.classList.remove('kc-drop-flash');
+              void sec.offsetWidth;
+              sec.classList.add('kc-drop-flash');
+              setTimeout(() => sec.classList.remove('kc-drop-flash'), 2200);
+            }
+          } catch (_) {}
+        }
+      }
       else if (a === 'errlog') {
         try {
           if (KC.toggleErrLog) KC.toggleErrLog();
@@ -339,7 +374,7 @@
       if (b) doAct(b.dataset.dact);
     });
     last = ''; render(); renderKeys();
-    timer = setInterval(render, 1000);
+    timer = setInterval(() => { if (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground()) return; render(); }, 1000); // v1.3.121: 1 sn (last hash skip → kasma yok)
   }
   function close() { clearInterval(timer); timer = 0; get()?.remove(); }
 

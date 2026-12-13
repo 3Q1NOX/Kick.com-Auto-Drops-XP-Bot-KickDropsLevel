@@ -1,63 +1,6 @@
 (function () {
   try {
-    // --- WebSocket hook ---
-    const NativeWS = window.WebSocket;
-    if (NativeWS && !NativeWS.__kcPatched) {
-      const BRIDGE = 'kickcontrol:ws';
-      function dispatch(raw) {
-        try {
-          const parsed = JSON.parse(raw);
-          // Dual bridge: CustomEvent (same-world) + postMessage (isolated content scripts)
-          try {
-            window.dispatchEvent(new CustomEvent(BRIDGE, { detail: parsed }));
-          } catch (_) {}
-          try {
-            window.postMessage({ source: 'kickcontrol-ws', packet: parsed }, '*');
-          } catch (_) {}
-        } catch (_) {}
-      }
-      function PatchedWS(url, protocols) {
-        const socket =
-          protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
-        try {
-          const u = String(url || '').toLowerCase();
-          if (
-            u.includes('pusher') ||
-            u.includes('ws-us') ||
-            u.includes('ws-eu') ||
-            u.includes('ws-') ||
-            u.includes('websocket') ||
-            u.includes('kick.com') ||
-            u.includes('ably') ||
-            u.includes('centrif') ||
-            u.includes('socket') ||
-            u.includes('realtime')
-          ) {
-            socket.addEventListener('message', (e) => {
-              try {
-                if (typeof e.data === 'string') {
-                  dispatch(e.data);
-                } else if (e.data && typeof e.data === 'object' && typeof e.data.text === 'function') {
-                  // Blob/ArrayBuffer rare path
-                  e.data.text().then((t) => { if (t) dispatch(t); }).catch(() => {});
-                }
-              } catch (_) {}
-            });
-          }
-        } catch (_) {}
-        return socket;
-      }
-      PatchedWS.prototype = NativeWS.prototype;
-      PatchedWS.CONNECTING = 0;
-      PatchedWS.OPEN = 1;
-      PatchedWS.CLOSING = 2;
-      PatchedWS.CLOSED = 3;
-      try {
-        Object.defineProperty(PatchedWS, 'name', { value: 'WebSocket' });
-      } catch (_) {}
-      PatchedWS.__kcPatched = true;
-      window.WebSocket = PatchedWS;
-    }
+    // v1.3.154: WebSocket hook KALDIRILDI — her mesajı JSON.parse + 2x dispatch ediyordu, dinleyen hiçbir kod yoktu (sohbet yoğun kanallarda CPU/bellek yükü).
 
     // --- Adblock fetch hook ---
     if (!window.__kcAdFetch) {
@@ -169,7 +112,9 @@
         const NativeCreate = Document.prototype.createElement;
         Document.prototype.createElement = function (tag, opts) {
           const el = NativeCreate.call(this, tag, opts);
-          if (adblockEnabled && String(tag).toLowerCase() === 'script') {
+          // v1.3.193: guard — zero overhead when adblock off (default)
+          if (!adblockEnabled) return el;
+          if (String(tag).toLowerCase() === 'script') {
             const desc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
             if (desc && desc.set) {
               Object.defineProperty(el, 'src', {
@@ -198,13 +143,18 @@
     if (!window.__kcSmart1080) {
       window.__kcSmart1080 = true;
       const FIXED_CAP = 160; // 160p sınırı (açık/kapalı)
-      let capOn = true;
-      try { capOn = localStorage.getItem('kc_q160_off') !== '1'; } catch (_) {}
-      let maxHeight = capOn ? FIXED_CAP : null; // ilk playlist isteğinden önce kayıtlı tercih uygulanır
+      // v1.3.142: varsayılan KAPALI — yanlış m3u8 rewrite / erken cap siteyi bozabiliyordu
+      let capOn = false;
+      try { capOn = localStorage.getItem('kc_q160_on') === '1'; } catch (_) {}
+      let maxHeight = capOn ? FIXED_CAP : null;
       window.__kcQualityMax = maxHeight;
 
+      let lastCapOn = maxHeight != null;
       function applyQualityCap(h) {
-        maxHeight = h == null || h === 'auto' ? null : FIXED_CAP;
+        const next = h == null || h === 'auto' ? null : FIXED_CAP;
+        const turningOn = next != null && !lastCapOn;
+        maxHeight = next;
+        lastCapOn = next != null;
         window.__kcQualityMax = maxHeight;
         const payload = { enabled: maxHeight != null, maxHeight: maxHeight };
         const ping = () => {
@@ -218,6 +168,20 @@
         setTimeout(ping, 300);
         setTimeout(ping, 1200);
         setTimeout(ping, 3000);
+        // v1.3.158: 160p AÇILINCA mevcut IVS worker sarmalanmamış olur → bir kez yumuşak yenile
+        // (kapalıyken worker'a dokunmuyoruz; açılınca yeni worker için reload şart)
+        if (turningOn && !window.__kcQ160Reloaded) {
+          window.__kcQ160Reloaded = true;
+          try {
+            sessionStorage.setItem('kc_q160_reload', '1');
+          } catch (_) {}
+          setTimeout(() => {
+            try {
+              if (window.__kcQualityMax == null) return; // kullanıcı hemen kapattıysa iptal
+              location.reload();
+            } catch (_) {}
+          }, 1200);
+        }
       }
 
       window.addEventListener('kc:quality', (e) => {
@@ -265,13 +229,38 @@
       }
 
       function heightOf(streamAttrs) {
-        const m = String(streamAttrs.RESOLUTION || '').match(/^\d+x(\d+)$/);
+        // RESOLUTION=1280x720 veya 720x1280 (nadiren)
+        const r = String(streamAttrs.RESOLUTION || '');
+        let m = r.match(/^(\d+)x(\d+)$/i);
+        if (m) {
+          const a = Number(m[1]);
+          const b = Number(m[2]);
+          return Math.min(a, b); // dikey/yatay fark etmez — kısa kenar ≈ height
+        }
+        m = r.match(/(?<!\d)(160|180|240|360|480|540|720|1080|1440|2160)(?!\d)/);
         return m ? Number(m[1]) : 0;
       }
 
       function nameHeight(name) {
-        const m = String(name || '').match(/(?<!\d)(160|180|240|360|480|720|1080|1440|2160)(?!\d)/);
+        const m = String(name || '').match(/(?<!\d)(160|180|240|360|480|540|720|1080|1440|2160)(?!\d)/i);
         return m ? Number(m[1]) : 0;
+      }
+
+      function bandwidthOf(streamAttrs) {
+        const n = parseInt(streamAttrs['AVERAGE-BANDWIDTH'] || streamAttrs.BANDWIDTH || '0', 10);
+        return isFinite(n) && n > 0 ? n : 0;
+      }
+
+      // BANDWIDTH → tahmini yükseklik (Kick / IVS kademeleri kabaca)
+      function heightFromBw(bw) {
+        if (!bw) return 0;
+        if (bw < 300000) return 160;
+        if (bw < 600000) return 240;
+        if (bw < 1200000) return 360;
+        if (bw < 2500000) return 480;
+        if (bw < 5000000) return 720;
+        if (bw < 9000000) return 1080;
+        return 1440;
       }
 
       function optimizeStreams(text) {
@@ -302,7 +291,10 @@
           const related = media.find(
             (m) => m.attrs.TYPE === 'VIDEO' && m.attrs['GROUP-ID'] === group
           );
-          return nameHeight(related && related.attrs.NAME) || nameHeight(group);
+          h = nameHeight(related && related.attrs.NAME) || nameHeight(group) || nameHeight(s.info);
+          if (h) return h;
+          // v1.3.159: RESOLUTION yoksa BANDWIDTH ile tahmin (Kick bazen sadece BW verir)
+          return heightFromBw(bandwidthOf(s.attrs));
         }
 
         // Keep streams at or below maxHeight; if none, keep the lowest available
@@ -312,11 +304,14 @@
         });
         if (!kept.length) {
           let lowest = null;
-          let lowestH = Infinity;
+          let lowestScore = Infinity;
           for (const s of streams) {
-            const h = streamH(s) || Infinity;
-            if (h < lowestH) {
-              lowestH = h;
+            const h = streamH(s);
+            const bw = bandwidthOf(s.attrs);
+            // Önce bilinen height, yoksa bandwidth
+            const score = h > 0 ? h : bw > 0 ? bw / 1000 : Infinity;
+            if (score < lowestScore) {
+              lowestScore = score;
               lowest = s;
             }
           }
@@ -442,12 +437,24 @@
             "  return out;\n" +
             "}\n" +
             "function heightOf(streamAttrs) {\n" +
-            "  const m = String(streamAttrs.RESOLUTION || '').match(/^\\d+x(\\d+)$/);\n" +
+            "  const r = String(streamAttrs.RESOLUTION || '');\n" +
+            "  let m = r.match(/^(\\d+)x(\\d+)$/i);\n" +
+            "  if (m) return Math.min(Number(m[1]), Number(m[2]));\n" +
+            "  m = r.match(/(?<!\\d)(160|180|240|360|480|540|720|1080|1440|2160)(?!\\d)/);\n" +
             "  return m ? Number(m[1]) : 0;\n" +
             "}\n" +
             "function nameHeight(name) {\n" +
-            "  const m = String(name || '').match(/(?<!\\d)(160|180|240|360|480|720|1080|1440|2160)(?!\\d)/);\n" +
+            "  const m = String(name || '').match(/(?<!\\d)(160|180|240|360|480|540|720|1080|1440|2160)(?!\\d)/i);\n" +
             "  return m ? Number(m[1]) : 0;\n" +
+            "}\n" +
+            "function bandwidthOf(a) {\n" +
+            "  const n = parseInt(a['AVERAGE-BANDWIDTH'] || a.BANDWIDTH || '0', 10);\n" +
+            "  return isFinite(n) && n > 0 ? n : 0;\n" +
+            "}\n" +
+            "function heightFromBw(bw) {\n" +
+            "  if (!bw) return 0;\n" +
+            "  if (bw < 300000) return 160; if (bw < 600000) return 240; if (bw < 1200000) return 360;\n" +
+            "  if (bw < 2500000) return 480; if (bw < 5000000) return 720; if (bw < 9000000) return 1080; return 1440;\n" +
             "}\n" +
             "function optimizeStreams(text) {\n" +
             "  if (maxHeight == null) return text;\n" +
@@ -469,12 +476,18 @@
             "    if (h) return h;\n" +
             "    const group = s.attrs.VIDEO || '';\n" +
             "    const related = media.find(m => m.attrs.TYPE === 'VIDEO' && m.attrs['GROUP-ID'] === group);\n" +
-            "    return nameHeight(related && related.attrs.NAME) || nameHeight(group);\n" +
+            "    h = nameHeight(related && related.attrs.NAME) || nameHeight(group) || nameHeight(s.info);\n" +
+            "    if (h) return h;\n" +
+            "    return heightFromBw(bandwidthOf(s.attrs));\n" +
             "  }\n" +
             "  let kept = streams.filter(s => { const h = streamH(s); return h > 0 && h <= maxHeight; });\n" +
             "  if (!kept.length) {\n" +
-            "    let lowest = null, lowestH = Infinity;\n" +
-            "    for (const s of streams) { const h = streamH(s) || Infinity; if (h < lowestH) { lowestH = h; lowest = s; } }\n" +
+            "    let lowest = null, lowestScore = Infinity;\n" +
+            "    for (const s of streams) {\n" +
+            "      const h = streamH(s); const bw = bandwidthOf(s.attrs);\n" +
+            "      const score = h > 0 ? h : (bw > 0 ? bw / 1000 : Infinity);\n" +
+            "      if (score < lowestScore) { lowestScore = score; lowest = s; }\n" +
+            "    }\n" +
             "    if (lowest) kept = [lowest]; else return text;\n" +
             "  }\n" +
             "  kept.sort((a, b) => streamH(b) - streamH(a));\n" +
@@ -522,15 +535,23 @@
         // Worker'ın kendi fetch'inde filtre kayboluyordu (constructor'da kapalı kalıyordu).
         // Karar Worker'ın kendi fetch yolunda güncel maxHeight (BroadcastChannel) üzerinden verilir.
         // Module worker (type:'module') sarmalanmaz — importScripts() module worker'da çalışmaz.
+        // v1.3.158: blob sarmalama hata verirse native'e düş — oynatıcı ölmesin / sekme kilitlenmesin
         window.Worker = class extends NativeWorker {
           constructor(url, options) {
             const absoluteUrl = new URL(String(url), location.href).href;
             const isModule = !!(options && options.type === 'module');
-            if (!isModule && IVS_WORKER_RE.test(absoluteUrl)) {
-              super(makeWorkerBlob(absoluteUrl), options);
-            } else {
-              super(url, options);
+            // Kalite KAPALIYKEN IVS Worker'a hiç dokunma (readyState=1 / siyah ekran riski)
+            if (!isModule && maxHeight != null && IVS_WORKER_RE.test(absoluteUrl)) {
+              try {
+                super(makeWorkerBlob(absoluteUrl), options);
+                return;
+              } catch (err) {
+                try {
+                  console.warn('[KC quality] IVS worker blob failed, native fallback', err);
+                } catch (_) {}
+              }
             }
+            super(url, options);
           }
         };
         window.Worker.__kcSmartPatched = true;
@@ -552,10 +573,27 @@
 
 
     // --- Background watch: spoof visibility so Kick keeps counting XP ---
+    // v1.3.142: DEFAULT OFF — sayfa açılışında spoof + event engeli Kick UI'yi siyah bırakıyordu.
+    // Content script farm açılınca kickcontrol-bgwatch ile açar. blur/pagehide ASLA engellenmez.
+    // v1.3.145: daha uzun boot grace + readyState kontrolü — "Sayfa Yanıt Vermiyor" / siyah ekran azaltıldı.
     if (!window.__kcVisSpoof) {
       window.__kcVisSpoof = true;
-      let visSpoofOn = true; // default ON
-      window.__kcBgWatchOn = true;
+      let visSpoofOn = false; // v1.3.142: default OFF (eski true siteyi bozuyordu)
+      window.__kcBgWatchOn = false;
+      const pageBootAt = Date.now();
+      // v1.3.145: 4→8 sn + document ready — Kick hydrate bitmeden spoof/activity yok
+      const BOOT_GRACE_MS = 8000;
+
+      function bootOk() {
+        try {
+          if (Date.now() - pageBootAt <= BOOT_GRACE_MS) return false;
+          const rs = document.readyState;
+          if (rs !== 'complete' && rs !== 'interactive') return false;
+          return true;
+        } catch (_) {
+          return Date.now() - pageBootAt > BOOT_GRACE_MS;
+        }
+      }
 
       function applyVisSpoof(on) {
         visSpoofOn = !!on;
@@ -580,7 +618,8 @@
             configurable: true,
             enumerable: true,
             get: function () {
-              if (visSpoofOn) return valueFn();
+              // v1.3.145: spoof sadece boot bitti + farm açıkken
+              if (visSpoofOn && bootOk()) return valueFn();
               return desc && desc.get ? desc.get.call(this) : valueFn();
             }
           });
@@ -597,26 +636,255 @@
         const origHasFocus = Document.prototype.hasFocus;
         if (typeof origHasFocus === 'function') {
           Document.prototype.hasFocus = function () {
-            if (visSpoofOn) return true;
+            if (visSpoofOn && bootOk()) return true;
             return origHasFocus.call(this);
           };
         }
       } catch (_) {}
 
       try {
-        const stop = (e) => {
-          if (!visSpoofOn) return;
+        // Sadece visibilitychange — blur/pagehide Kick UI / odak için gerekli, engelleme!
+        const stopVis = (e) => {
+          if (!visSpoofOn || !bootOk()) return;
           try {
             e.stopImmediatePropagation();
-            e.preventDefault();
           } catch (_) {}
         };
-        ['visibilitychange', 'webkitvisibilitychange', 'blur', 'pagehide', 'freeze'].forEach(
-          (ev) => {
-            document.addEventListener(ev, stop, true);
-            window.addEventListener(ev, stop, true);
+        ['visibilitychange', 'webkitvisibilitychange'].forEach((ev) => {
+          document.addEventListener(ev, stopVis, true);
+          window.addEventListener(ev, stopVis, true);
+        });
+        // freeze: Page Lifecycle — sadece farm açıkken ve boot bittikten sonra
+        // v1.3.145: stopImmediatePropagation yerine sadece preventDefault (daha az agresif)
+        document.addEventListener('freeze', (e) => {
+          if (!visSpoofOn || !bootOk()) return;
+          try { e.preventDefault(); } catch (_) {}
+        }, true);
+      } catch (_) {}
+    }
+
+    // --- v1.3.140: Drop activity keepalive — güçlendirilmiş presence
+    // normal: ~12 sn; aggressive: ~5 sn + down/up + scroll + focus + play + touch
+    if (!window.__kcActivityKeep) {
+      window.__kcActivityKeep = true;
+      let actOn = false;
+      let actAggressive = false;
+      let actTimer = null;
+      let actIntervalMs = 12000;
+      let lastFireAt = 0;
+      window.__kcActivityLastFire = 0;
+
+      function pickVideo() {
+        try {
+          const list = [];
+          document.querySelectorAll('video-player video, video.vjs-tech, main video, #video-player video, video').forEach((v) => {
+            if (!(v instanceof HTMLVideoElement)) return;
+            let w = 0, h = 0;
+            try {
+              const r = v.getBoundingClientRect();
+              w = r.width || 0;
+              h = r.height || 0;
+            } catch (_) {}
+            if (w < 40 && h < 40) return;
+            list.push({ v, s: w * h + (!v.paused ? 5e6 : 0) + (v.readyState >= 2 ? 1e5 : 0) });
+          });
+          list.sort((a, b) => b.s - a.s);
+          return list[0] ? list[0].v : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function dispatchAll(target, type, opts) {
+        try {
+          if (type.indexOf('pointer') === 0 && typeof PointerEvent === 'function') {
+            target.dispatchEvent(new PointerEvent(type, opts));
+          } else if (type.indexOf('mouse') === 0 || type === 'click') {
+            target.dispatchEvent(new MouseEvent(type, opts));
+          } else if (type.indexOf('touch') === 0 && typeof TouchEvent === 'function') {
+            try {
+              const touch = new Touch({
+                identifier: 1,
+                target: target,
+                clientX: opts.clientX,
+                clientY: opts.clientY,
+                screenX: opts.screenX,
+                screenY: opts.screenY,
+                pageX: opts.clientX,
+                pageY: opts.clientY
+              });
+              target.dispatchEvent(new TouchEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                touches: type === 'touchend' ? [] : [touch],
+                targetTouches: type === 'touchend' ? [] : [touch],
+                changedTouches: [touch]
+              }));
+            } catch (_) {}
+          } else {
+            target.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
           }
-        );
+        } catch (_) {}
+      }
+
+      // v1.3.143: kullanıcı etkileşimi varken presence YAPMA (odak çalma / donma hissi)
+      let lastUserActAt = 0;
+      try {
+        ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((t) => {
+          document.addEventListener(t, (e) => {
+            if (e.isTrusted) lastUserActAt = Date.now();
+          }, true);
+        });
+      } catch (_) {}
+
+      function fireActivity() {
+        if (!actOn) return;
+        try {
+          // v1.3.145: boot / hydrate bitmeden presence yok (Sayfa Yanıt Vermiyor önlemi)
+          try {
+            if (typeof window.__kcVisSpoof !== 'undefined') {
+              // pageBootAt + BOOT_GRACE aynı scope'ta değil; zaman + readyState ile koru
+              if (document.readyState !== 'complete' && document.readyState !== 'interactive') return;
+            }
+          } catch (_) {}
+          // v1.3.144: kullanıcı sohbet yazarken atla (2 sn); presence yine de düzenli çalışsın (drop ilerlemesi)
+          if (Date.now() - lastUserActAt < 2000) return;
+          const ae = document.activeElement;
+          if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
+
+          const v = pickVideo();
+          if (!v) return;
+          // Sadece video — player parent'a event yok (daha az DOM / UI donması)
+          const targets = [v];
+          const baseX = 120 + Math.floor(Math.random() * 40);
+          const baseY = 90 + Math.floor(Math.random() * 30);
+
+          // v1.3.145: adım sayısı düşürüldü (agresif 2, normal 1) — main thread yükü azaltıldı
+          const steps = actAggressive ? 2 : 1;
+          for (let i = 0; i < steps; i++) {
+            const x = baseX + i;
+            const y = baseY + (i % 2);
+            const opts = {
+              bubbles: true,
+              cancelable: true,
+              view: window,
+              clientX: x,
+              clientY: y,
+              screenX: x,
+              screenY: y,
+              pageX: x,
+              pageY: y,
+              movementX: i === 0 ? 0 : 1,
+              movementY: 0,
+              pointerId: 1,
+              pointerType: 'mouse',
+              isPrimary: true,
+              buttons: 0
+            };
+            dispatchAll(v, 'pointermove', opts);
+            dispatchAll(v, 'mousemove', opts);
+          }
+
+          // v1.3.145: normal modda sadece pointermove + play; down/up sadece agresif
+          // (pointerdown/up bazı Kick UI handler'larını tetikleyip kilitliyordu)
+          if (actAggressive) {
+            const opts = {
+              bubbles: true,
+              cancelable: true,
+              view: window,
+              clientX: baseX,
+              clientY: baseY,
+              screenX: baseX,
+              screenY: baseY,
+              pointerId: 1,
+              pointerType: 'mouse',
+              isPrimary: true,
+              button: 0,
+              buttons: 1
+            };
+            dispatchAll(v, 'pointerdown', opts);
+            dispatchAll(v, 'mousedown', opts);
+            opts.buttons = 0;
+            dispatchAll(v, 'pointerup', opts);
+            dispatchAll(v, 'mouseup', opts);
+          }
+          try {
+            // v1.3.179: paused VEYA EMPTY (readyState<2) — arka plan siyah ekran
+            if (v && !v.ended && typeof v.play === 'function') {
+              const dead = (v.readyState || 0) < 2 || (!(v.buffered && v.buffered.length) && (Number(v.currentTime)||0) < 0.5);
+              if (v.paused || dead) {
+                const p = v.play();
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+              }
+            }
+          } catch (_) {}
+
+          // visibility re-assert — sadece gerçekten gizliyse ve spoof açıksa (defineProperty spam yok)
+          try {
+            if (window.__kcBgWatchOn && document.visibilityState !== 'visible') {
+              Object.defineProperty(document, 'visibilityState', {
+                configurable: true, get: () => 'visible'
+              });
+              Object.defineProperty(document, 'hidden', {
+                configurable: true, get: () => false
+              });
+            }
+          } catch (_) {}
+
+          lastFireAt = Date.now();
+          window.__kcActivityLastFire = lastFireAt;
+        } catch (_) {}
+      }
+
+      function setActivity(on, aggressive, intervalMs) {
+        actOn = !!on;
+        actAggressive = !!aggressive;
+        if (typeof intervalMs === 'number' && intervalMs >= 3000) {
+          actIntervalMs = intervalMs;
+        } else {
+          // v1.3.145: normal 10 sn (daha az main-thread yükü), agresif 6 sn
+          actIntervalMs = actAggressive ? 3000 : 5000; // v1.3.183 arka plan — daha sık atış
+        }
+        if (actTimer) {
+          clearInterval(actTimer);
+          actTimer = null;
+        }
+        if (actOn) {
+          // İlk ateş: boot grace sonrası (sayfa donmasın)
+          setTimeout(() => { try { fireActivity(); } catch (_) {} }, 8500);
+          actTimer = setInterval(fireActivity, actIntervalMs);
+          // sekme gizlenince de tetikle
+          try {
+            document.addEventListener('visibilitychange', fireActivity, true);
+          } catch (_) {}
+        }
+      }
+
+      window.addEventListener('message', (e) => {
+        try {
+          if (e.source !== window) return;
+          const d = e.data;
+          if (!d || d.source !== 'kickcontrol-activity') return;
+          if (typeof d.enabled === 'boolean') {
+            setActivity(d.enabled, !!d.aggressive, d.intervalMs);
+          }
+        } catch (_) {}
+      });
+      // v1.3.183: pencere focus / sekme görünür olunca anında fire
+      try {
+        window.addEventListener('focus', () => { if (actOn) { try { fireActivity(); } catch (_) {} } }, true);
+        document.addEventListener('visibilitychange', () => {
+          if (actOn && document.visibilityState === 'visible') {
+            setTimeout(() => { try { fireActivity(); } catch (_) {} }, 200);
+          }
+        }, true);
+      } catch (_) {}
+
+      // freeze / resume — Page Lifecycle
+      try {
+        document.addEventListener('resume', () => {
+          if (actOn) fireActivity();
+        }, true);
       } catch (_) {}
     }
 
@@ -627,7 +895,9 @@
         const origPause = MP.pause;
         MP.pause = function () {
           try {
-            if (this && this.tagName === 'VIDEO' && !this.paused && !this.ended) {
+            const __n = Date.now();
+            if (this && this.tagName === 'VIDEO' && !this.paused && !this.ended && (__n - (MP.__kcPT || 0) > 1000)) {
+              MP.__kcPT = __n;
               const frames = String(new Error().stack || '').split('\n').slice(2, 6).map((x) =>
                 x.trim().replace(/^at\s+/, '').replace(/https?:\/\/[^\s)]*\/([^\/\s)]+)/g, '$1')
               );
@@ -637,6 +907,32 @@
           return origPause.apply(this, arguments);
         };
         MP.__kcPauseTrace = true;
+      }
+    } catch (_) {}
+
+
+    // --- v1.3.110: Kick'in KENDİ gamification/ödül isteklerini pasif dinle (panel açılmadan gerçek süre için) ---
+    try {
+      if (!window.__kcGamiSniff) {
+        window.__kcGamiSniff = true;
+        const GAMI_RE = /kick\.com\/api\/.*(gamification|challenge|daily|reward|streak|watch[-_]?time|loyalty)/i;
+        const prevF = window.fetch;
+        window.fetch = function (input, init) {
+          const p = prevF.apply(this, arguments);
+          try {
+            const url = String((input && input.url) || input || '');
+            if (GAMI_RE.test(url) && !/\/claim(\?|$)/i.test(url)) {
+              p.then((r) => {
+                try {
+                  r.clone().json().then((j) => {
+                    try { window.postMessage({ source: 'kickcontrol-gami', url: url.replace(/\?.*$/, ''), json: j }, '*'); } catch (_) {}
+                  }).catch(() => {});
+                } catch (_) {}
+              }).catch(() => {});
+            }
+          } catch (_) {}
+          return p;
+        };
       }
     } catch (_) {}
 

@@ -366,3 +366,55 @@
 #kc-keys-overlay .kc-k-plus { font-style: normal; color: var(--im-text-dis, #808080); }
 #kc-keys-overlay .kc-k-empty { padding: 6px 0; color: var(--im-text-dis, #808080); }
 #kc-keys-overlay .kc-k-empty small { display: block; margin-top: 2px; }
+
+/* v1.3.115 */
+#kc-drops-hud, #kc-camp-picker, #kc-dash, #kc-lx-card {
+  contain: layout style;
+}
+#kc-dhud-body, #kc-camp-list {
+  contain: content;
+}
+
+/* v1.3.120: drop ilerleme artınca yanıp sönme */
+.kc-drop-flash {
+  animation: kc-drop-blink 0.55s ease-in-out 4;
+  outline: 1px solid #53fc18aa;
+  box-shadow: 0 0 12px #53fc1866, inset 0 0 8px #53fc1833;
+}
+.kc-drop-flash-bar {
+  animation: kc-drop-bar-pulse 0.5s ease-in-out 4 !important;
+  filter: brightness(1.45) saturate(1.3);
+}
+@keyframes kc-drop-blink {
+  0%, 100% { background-color: transparent; }
+  50% { background-color: rgba(83, 252, 24, 0.22); }
+}
+@keyframes kc-drop-bar-pulse {
+  0%, 100% { filter: brightness(1); }
+  50% { filter: brightness(1.6) saturate(1.4); }
+}
+.kc-drop-flash-tip {
+  position: absolute;
+  right: 8px;
+  top: 28px;
+  z-index: 5;
+  pointer-events: none;
+  padding: 3px 8px;
+  font: 12px/1.3 Consolas, monospace;
+  color: #0a0;
+  background: #0f1a0fe8;
+  border: 1px solid #53fc18;
+  border-radius: 2px;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.25s ease, transform 0.35s ease;
+  white-space: nowrap;
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kc-drop-flash-tip-out {
+  opacity: 1;
+  transform: translateY(0);
+}
+#kc-drops-hud, #kc-dash { position: relative; }

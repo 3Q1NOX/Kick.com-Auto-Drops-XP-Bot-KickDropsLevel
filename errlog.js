@@ -74,10 +74,16 @@
   }
   function schedule() { if (!flushT) flushT = setTimeout(persist, 2500); }
 
-  /* console.warn yerine: "[KC] ..." uyarılarını günlüğe yaz, konsola da düşür */
+  /* "[KC] ..." uyarılarını günlüğe yaz. v1.3.164: console.warn YOK —
+     Brave/Chrome bunu uzantı "Hatalar" paneline yazar (soft-reload spam). */
   window.KCwarn = function () {
     const a = Array.prototype.slice.call(arguments);
-    try { console.warn.apply(console, a); } catch (_) {}
+    try {
+      console.log.apply(
+        console,
+        a.map((x) => (x && typeof x === 'object' && !(x instanceof Error) ? str(x) : x))
+      );
+    } catch (_) {}
     try {
       let src = 'KC', first = a[0];
       if (typeof first === 'string') {
@@ -88,6 +94,12 @@
     } catch (_) {}
   };
   KC.elog = elog;
+  // v1.3.178: anında yaz — kanal geçişinden hemen sonra sayfa değişince kayıt kayboluyordu
+  KC.elogFlush = () => { try { if (flushT) { clearTimeout(flushT); flushT = 0; } persist(); } catch (_) {} };
+  try {
+    window.addEventListener('pagehide', () => KC.elogFlush());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) KC.elogFlush(); });
+  } catch (_) {}
   KC.errlog = {
     list: () => view.slice(),
     clear: () => { view = []; mem = []; dirty.clear(); lastByMsg.clear(); try { chrome.storage.local.set({ [KEY]: [] }); } catch (_) {} renderWin(); },

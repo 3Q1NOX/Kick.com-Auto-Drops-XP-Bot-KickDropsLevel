@@ -1,7 +1,8 @@
 (function () {
   const KC = (window.KickControl = window.KickControl || {});
   const t = (k, v) => (KC.t ? KC.t(k, v) : k);
-  const TRUE_DEFAULT = ['daily_ring', 'drops_auto_claim', 'drops_hud', 'stall_guard', 'level_xp_hud', 'level_xp_ring', 'kick_adblock', 'anti_stuck', 'bg_watch', 'quality_160'];
+  // quality_160 kapalı; drop_activity açık (ilerleme için)
+  const TRUE_DEFAULT = ['daily_ring', 'drops_auto_claim', 'drops_hud', 'stall_guard', 'level_xp_hud', 'level_xp_ring', 'kick_adblock', 'anti_stuck', 'bg_watch', 'drop_activity'];
   const getBool = (k) => (TRUE_DEFAULT.includes(k) ? KC.settings[k] !== false : !!KC.settings[k]);
   const $ = (s, r) => (r || document).querySelector(s);
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
@@ -112,7 +113,7 @@
   const BINDS = [
     ['menu', 'Menüyü aç/kapat'], ['drops_enabled', 'Drop farm'], ['level_bot', 'Level Bot'],
     ['level_xp_hud', 'Level XP paneli'], ['anti_stuck', 'Anti-stuck'], ['stall_guard', 'Onarıcı'],
-    ['kick_adblock', 'Kick Adblock'], ['click_to_pause', 'Click to Pause'], ['fps_boost', 'FPS Boost'], ['next_stream', 'Sonraki yayın'], ['fix_stream', 'Yayını düzelt'], ['fix_lag', 'Gecikmeyi düzelt'], ['keys_overlay', 'Kısayol listesi'], ['dash', 'Dashboard'], ['camp', 'Kampanya paneli']
+    ['kick_adblock', 'Kick Adblock'], ['next_stream', 'Sonraki yayın'], ['fix_stream', 'Yayını düzelt'], ['fix_lag', 'Gecikmeyi düzelt'], ['keys_overlay', 'Kısayol listesi'], ['dash', 'Dashboard'], ['camp', 'Kampanya paneli']
   ];
   KC.BINDS = BINDS;
   const POS = [
@@ -133,18 +134,13 @@
         chk('level_bot', 'Level bot (yayın izle)') + chk('level_xp_hud', 'Level XP paneli') + chk('level_xp_ring', 'Profil XP halkası') +
         combo('min_viewers', 'Min. izleyici', [[0, 'Hepsi'], [5, '5+'], [10, '10+'], [25, '25+'], [50, '50+'], [100, '100+'], [250, '250+'], [500, '500+']])) +
       head('Yayın',
-        chk('quality_160', '160p kalite') +
-        chk('fps_boost', 'FPS Boost (gereksizleri kapat)') +
-        chk('fps_hide_chat', 'FPS Boost: sohbeti gizle') +
-        chk('chat_hide_gifs', 'Sohbet: GIF / animasyonlu emote gizle') +
-        chk('chat_hide_badges', 'Sohbet: badge gizle (mod/sub/vip…)') +
-        combo('video_filter', 'Video filtresi', [['off', 'Kapalı'], ['vivid', 'Canlı'], ['dim', 'Loş'], ['dark', 'Koyu'], ['gray', 'Gri'], ['hide', 'Gizle']])) +
+        chk('quality_160', '160p kalite')) +
       head('Kampanyalar',
         '<div class="m-row">' + btn('m-refresh', 'Yenile') + btn('m-camp', 'Kampanya paneli') + btn('m-claim', 'Claim') + btn('m-log', 'Log') + '</div>' +
         '<div id="kc-drops-list" class="kc-drops-list"></div>');
 
     const guard =
-      head('Koruma', chk('anti_stuck', 'Anti-stuck') + chk('bg_watch', 'Sekmeyi aktif tut') + chk('no_mute', 'Yayın sessize alınmasın') + chk('stall_guard', 'Onarıcı (pencere küçülünce)') + chk('stall_auto', 'Gecikmede otomatik onar') +
+      head('Koruma', chk('anti_stuck', 'Anti-stuck') + chk('bg_watch', 'Sekmeyi aktif tut') + chk('no_mute', 'Yayın sessize alınmasın') + chk('drop_activity', 'Drop activity (sürekli tetik)') + chk('aggressive_presence', 'Agresif presence (çift tarayıcı)') + chk('stall_guard', 'Onarıcı (pencere küçülünce)') + chk('stall_auto', 'Gecikmede otomatik onar') +
         '<div class="m-row"><input class="m-in" type="number" min="1" max="120" step="1" data-key="stall_lag_sec" style="width:70px"><span>Gecikme eşiği (sn)</span></div>' +
         '<div class="m-stat"><b>Gecikme</b><span id="m-lag-val">—</span></div>' +
         '<div class="m-row">' + btn('m-lag', 'Gecikmeyi düzelt (canlıya geç)') + '</div>' +
@@ -162,7 +158,7 @@
       head('Yayın kontrolü', '<div class="m-row">' + btn('m-fix', 'Yayını düzelt') + btn('m-next', 'Sonraki yayın') + '</div>');
 
     const extra =
-      head('Araçlar', chk('kick_adblock', 'Kick Adblock') + chk('click_to_pause', 'Click to Pause')) +
+      head('Araçlar', chk('kick_adblock', 'Kick Adblock')) +
       head('Koordinat seçici',
         combo('', 'Hedef', POS.map((p) => [p[0], p[1]]).concat([['clipboard', 'Sadece kopyala']])).replace('data-key=""', 'id="m-ct"') +
         combo('', 'Seçim tipi', [['point', 'Nokta (X Y)'], ['rect', 'Kare (x y w h)']]).replace('data-key=""', 'id="m-cm"') +
@@ -360,7 +356,6 @@
         else if (el.type === 'range' || el.type === 'number' || key === 'min_viewers') v = parseInt(el.value, 10);
         else v = el.value;
         KC.saveSetting(key, v);
-        if (key === 'video_filter' && KC.applyVideoFilter) KC.applyVideoFilter();
       });
       if (el.type === 'range') el.addEventListener('input', () => {
         const lab = $('[data-val="' + key + '"]', root);
@@ -507,7 +502,7 @@
       else if (hit(b.fix_stream, e, typing)) fn = () => act('fix');
       else if (hit(b.fix_lag, e, typing)) fn = () => act('lag');
       else {
-        for (const k of ['drops_enabled', 'level_bot', 'level_xp_hud', 'anti_stuck', 'stall_guard', 'kick_adblock', 'click_to_pause', 'fps_boost'])
+        for (const k of ['drops_enabled', 'level_bot', 'level_xp_hud', 'anti_stuck', 'stall_guard', 'kick_adblock'])
           if (hit(b[k], e, typing)) { fn = () => KC.saveSetting(k, !getBool(k)); break; }
       }
       if (!fn) return;

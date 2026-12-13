@@ -5,6 +5,8 @@
     anti_stuck: true,
     bg_watch: true,
     no_mute: true, // yayın sessize alınmasın (sessize alınırsa sesi geri aç)
+    drop_activity: true, // v1.3.140: farm açıkken MAIN presence (~12s)
+    aggressive_presence: false, // v1.3.140: çift tarayıcı — ~5s presence + touch/scroll/focus + ses
     drops_enabled: false,
     drops_selected: [],
     drops_auto_claim: true,
@@ -26,25 +28,20 @@
     col_hud: '', // ödül karesi / level yazıları: '' = otomatik (durum rengi)
     ui_scale: 'auto', // menü boyutu: auto | 1 | 1.25 | 1.5 ...
     hud_compact: true,
-    video_filter: 'off', // off | dim | dark | gray | hide
     stall_guard: true,
     stall_lag_sec: 30, // canlıdan bu kadar sn geride kalınca (oto onar açıksa) canlıya atla
     stall_auto: false, // gecikmede kendiliğinden onarma
-    stall_t1: 10, // takılma kaç sn sürerse 1. müdahale (boşluk atla / oynat)
-    stall_t2: 25, // 2. müdahale (yeniden oynat)
-    stall_t3: 45, // 3. müdahale (güçlü onarım)
+    stall_t1: 15, // takılma kaç sn sürerse 1. müdahale (boşluk atla / oynat)
+    stall_t2: 40, // 2. müdahale (yeniden oynat)
+    stall_t3: 70, // 3. müdahale (güçlü onarım)
     stall_cool: 45, // otomatik canlıya-geç arası en az bekleme (sn)
     stall_margin: 6, // canlıya atlarken bırakılan tampon payı (sn)
     stall_qpause: 30, // kalite menüsü seçilince otomatik onarım duraklaması (sn, 0 = kapalı)
     stall_bg_idle: true, // sekme arka plandayken (ve dönünce kısa süre) otomatik onarım / canlıya-geç yapma
     stall_fg_grace: 10, // sekmeye dönünce otomatik onarım öncesi bekleme (sn)
-    stall_reload: false,
+    stall_reload: true, // v1.3.181: EMPTY siyah ekranda soft reload açık
     daily_reward_auto: true, // Kick Günlük Ödül (Daily Reward) hazır olunca otomatik al // uzun yükleme takılmasında sayfa yenile (sadece farm açıkken)
     quality_160: false, // 160p sınırı açık/kapalı
-    fps_boost: false, // FPS Boost: animasyon/blur/gölge kapat, önizleme videolarını durdur
-    fps_hide_chat: false, // FPS Boost açıkken sohbeti de gizle
-    chat_hide_gifs: false, // sohbet: animasyonlu GIF/emote gizle
-    chat_hide_badges: false, // sohbet: badge (mod/sub/vip…) gizle
     stall_debug: false,
     min_viewers: 10, // level bot: min izleyici (0=hepsi)
     switch_log: [],
@@ -79,16 +76,13 @@
     menu_open: { 'Config (ayar dosyası)': true, 'Drops Farm': true, Durum: true, Ekstra: true, Görünüm: true, Kampanyalar: false, 'Koordinat seçici': true, Koruma: true, Kısayollar: false, 'Level Bot': true, Saydamlık: true, 'Tüm pencereler (hepsi birden)': true, Yayın: true, 'Yayın kontrolü': true },
     lx_closed: [],
     kick_adblock: false,
-    click_to_pause: true,
     keybinds: {
       anti_stuck: '',
       camp: '',
-      click_to_pause: '',
       dash: '',
       drops_enabled: 'Home',
       fix_lag: '',
       fix_stream: 'F10',
-      fps_boost: '',
       keys_overlay: '',
       kick_adblock: '',
       level_bot: 'F4',
@@ -116,6 +110,7 @@
   KC.settingsReady = new Promise((resolve) => {
     try {
       // get(null): DEFAULTS'ta olmayan anahtarlar da (op_* saydamlık vb.) yüklensin
+      if (!chrome || !chrome.storage || !chrome.storage.local) { resolve({ ...DEFAULTS }); return; }
       chrome.storage.local.get(null, (all) => {
         const data = { ...DEFAULTS, _migrated_local: false, ...(all || {}) };
         const done = (vals) => {
@@ -126,12 +121,123 @@
             if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 85) {
               const prevOpen = KC.settings.menu_open && typeof KC.settings.menu_open === 'object' ? KC.settings.menu_open : {};
               const o = {
-                stall_t1: 10, stall_t2: 25, stall_t3: 45, stall_cool: 45, stall_margin: 6, stall_qpause: 30,
+                stall_t1: 15, stall_t2: 40, stall_t3: 70, stall_cool: 45, stall_margin: 6, stall_qpause: 30,
                 stall_bg_idle: true, stall_fg_grace: 10, stall_reload: false, stall_auto: false,
                 cfg_ver: 85, menu_open: { ...prevOpen, 'Tetiklenme ayarları': true }
               };
               Object.assign(KC.settings, o);
-              try { chrome.storage.local.set(o); } catch (_) {}
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.143: 160p + agresif presence + coord_picker siteyi donduruyordu — bir kez zorla kapat
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 143) {
+              const o = {
+                quality_160: false,
+                aggressive_presence: false,
+                coord_picker: false,
+                cfg_ver: 143
+              };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+              try {
+                localStorage.removeItem('kc_q160_on');
+                localStorage.setItem('kc_q160_off', '1');
+              } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.145: unresponsive / freeze — agresif presence + stall_auto bir kez kapat; cfg_ver yükselt
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 145) {
+              const o = {
+                aggressive_presence: false,
+                stall_auto: false,
+                quality_160: false,
+                coord_picker: false,
+                cfg_ver: 145
+              };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.146: uyku/arka plan — stall_auto kapalı kalsın, cfg_ver
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 146) {
+              const o = {
+                aggressive_presence: false,
+                stall_auto: false,
+                cfg_ver: 146
+              };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.147
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 147) {
+              const o = { cfg_ver: 147 };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+            }
+          } catch (_) {}
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 148) {
+              const o = { cfg_ver: 148 };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.156: Brave / sekme kilitlenmesi — riskli ayarları bir kez daha zorla kapat
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 156) {
+              const o = {
+                aggressive_presence: false,
+                stall_auto: false,
+                quality_160: false,
+                coord_picker: false,
+                stall_reload: false,
+                cfg_ver: 156
+              };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+              try {
+                localStorage.removeItem('kc_q160_on');
+                localStorage.setItem('kc_q160_off', '1');
+              } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.158: 160p güvenli hale getirildi — quality_160 artık zorla kapatılmaz (kullanıcı açabilir)
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 158) {
+              const o = { cfg_ver: 158 };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.171: siyah ekran / player-stuck döngüsü — 160p + agresif stall bir kez sıfırla
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 171) {
+              const o = {
+                quality_160: false,
+                stall_auto: false,
+                stall_reload: true,
+                bg_watch: true,
+                cfg_ver: 171
+              };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
+              try {
+                localStorage.removeItem('kc_q160_on');
+                localStorage.setItem('kc_q160_off', '1');
+              } catch (_) {}
+            }
+          } catch (_) {}
+          // v1.3.182: 160p kullanıcı tercihi — stall/load artık quality_160'ı zorla kapatmaz
+          try {
+            if ((parseInt(KC.settings.cfg_ver, 10) || 0) < 182) {
+              const o = { cfg_ver: 182, stall_reload: true };
+              Object.assign(KC.settings, o);
+              try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set(o); } catch (_) {}
             }
           } catch (_) {}
           resolve(KC.settings);
@@ -140,7 +246,7 @@
         try {
           chrome.storage.sync.get(DEFAULTS, (old) => {
             const merged = { ...DEFAULTS, ...(old || {}), ...(all || {}) };
-            try { chrome.storage.local.set({ ...merged, _migrated_local: true }); } catch (_) {}
+            try { if (chrome && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ...merged, _migrated_local: true }); } catch (_) {}
             done(merged);
           });
         } catch (_) {
@@ -175,6 +281,14 @@
     return { key: 'other', label: r || 'Bilinmiyor', color: '#9aa3b2' };
   };
   KC.logSwitch = (from, to, reason) => {
+    // v1.3.130: kanal geçişi hata günlüğüne de yazılsın (kim/neden/hangi sekme) — "sürekli kanal değiştiriyor" teşhisi için
+    try {
+      if (typeof KC.elog === 'function') {
+        KC.elog('info', 'switch', 'KANAL GEÇİŞİ ' + (from || '?') + ' → ' + (to || '?') + ' · sebep=' + (reason || '?') +
+          ' · sekme=' + (document.hidden ? 'arka plan' : 'ön plan') +
+          ' · farm=' + !!KC.settings?.drops_enabled + ' · levelbot=' + !!KC.settings?.level_bot);
+      }
+    } catch (_) {}
     try {
       const log = Array.isArray(KC.settings?.switch_log) ? KC.settings.switch_log.slice() : [];
       log.unshift({ at: Date.now(), from: from || '', to: to || '', reason: reason || '' });
@@ -194,10 +308,12 @@
       batch[k] = _dirty[k];
       delete _dirty[k];
     }
+    // v1.3.147: chrome.storage yoksa (context invalid / erken yükleme) sessizce atla
     try {
+      if (!chrome || !chrome.storage || !chrome.storage.local) return;
       chrome.storage.local.set(batch, () => {
         try {
-          if (chrome.runtime.lastError && typeof KC.elog === 'function') {
+          if (chrome.runtime && chrome.runtime.lastError && typeof KC.elog === 'function') {
             KC.elog('warn', 'settings', 'storage yazılamadı: ' + chrome.runtime.lastError.message);
           }
         } catch (_) {}
@@ -214,7 +330,12 @@
     KC.settings[key] = value;
     _dirty[key] = value;
     // Anında da yaz (tek anahtar) — kayıp riskini azalt
-    try { chrome.storage.local.set({ [key]: value }); } catch (_) {}
+    // v1.3.147: chrome.storage.local yoksa atla (Cannot read ... 'local')
+    try {
+      if (chrome && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.set({ [key]: value });
+      }
+    } catch (_) {}
     if (!_flushT) _flushT = setTimeout(flushSettings, 80);
     KC.emit('setting:' + key, value);
     KC.emit('settings:changed', { key, value });

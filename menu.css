@@ -147,3 +147,30 @@
 #kc-menu .m-colpick { width: 30px; height: 20px; padding: 0; margin-left: 4px; flex: none; cursor: pointer; background: none; border: 1px solid var(--im-border, #6e6e8080); }
 #kc-menu .m-colpick::-webkit-color-swatch-wrapper { padding: 0; }
 #kc-menu .m-colpick::-webkit-color-swatch { border: 0; }
+
+
+/* v1.3.115: menü kasması — boyama/contain */
+#kc-menu {
+  contain: layout style;
+  content-visibility: auto;
+  will-change: auto;
+}
+#kc-menu .m-body,
+#kc-menu .m-pane,
+#kc-menu #kc-drops-list {
+  contain: layout style;
+}
+#kc-menu .m-ch,
+#kc-menu .m-row,
+#kc-menu .kc-drops-card {
+  content-visibility: auto;
+  contain: layout style;
+}
+#kc-menu,
+#kc-menu * {
+  transition-duration: 0.05s;
+  animation-duration: 0.05s;
+}
+#kc-menu input[type="range"] {
+  touch-action: none;
+}

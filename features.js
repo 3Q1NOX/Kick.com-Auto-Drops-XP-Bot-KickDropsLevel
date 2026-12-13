@@ -17,11 +17,13 @@
       ['Min. izleyici', 'Level bot yalnızca bu sayıdan fazla izleyicisi olan kanallara girer.']
     ]],
     ['Koruma', [
-      ['Anti-stuck', 'Yayın durursa ya da takılırsa videoyu yeniden oynatır.'],
-      ['Sekmeyi aktif tut', 'Sekme arka plandayken de Kick\'in "izliyor" saymasını (XP/drop) sürdürür.'],
+      ['Anti-stuck', 'Yayın durursa, kare donarsa ya da siyah ekranda kalırsa videoyu yeniden oynatır; 3 kademeli müdahale + sayfa yenileme.'],
+      ['Sekmeyi aktif tut', 'Sekme arka planda ya da başka pencerede bile Kick\'in izleniyor saymasını (XP/drop) sürdürür: visibilityState, hasFocus ve visibilitychange olaylarını spoof\'lar.'],
       ['Yayın sessize alınmasın', 'Video sessize alınırsa sesi geri açar (kapatırsan elle sessize alabilirsin).'],
-      ['Onarıcı (pencere küçülünce)', 'Tarayıcı penceresi küçülünce takılan yayını düzeltir; takılma durumunu izler.'],
-      ['Gecikmede otomatik onar', 'Yayın canlıdan eşik süresinden fazla geride kalırsa otomatik canlıya geçer.'],
+      ['Drop activity (sürekli tetik)', 'Farm açıkken ~6 sn\'de bir hafif pointermove/mousemove üretir; agresif presence açıksa ~4 sn\'de bir pointerdown/up da eklenir. Drops API güncel adresine (web.kick.com) gönderilir.'],
+      ['Agresif presence (çift tarayıcı)', 'Bu sekmenin sayılma şansını artırır: ~4 sn\'de bir pointerdown/up + ses zorlama + no_mute/bg_watch otomatik açılır. Kick presence sistemi oturum bazlı çalışır — garanti değil.'],
+      ['Onarıcı (pencere küçülünce)', 'Takılma/dondurma durumunu 2.5–5 sn ticklerle izler; 3 kademede müdahale eder (boşluk atla → yeniden oynat → güçlü onarım). Pencere küçülünce de çalışır.'],
+      ['Gecikmede otomatik onar', 'Yayın belirlenen eşik saniyesinden fazla geride kalırsa seekToLive ile otomatik canlıya geçer.'],
       ['Gecikme eşiği (sn)', 'Otomatik canlıya geçişin kaç saniye gecikmede başlayacağı. Altında Gecikme rakamı canlı görünür.'],
       ['Gecikmeyi düzelt', 'Anında canlı yayına geçer ("Canlı Yayına Geç"); kısayol atanabilir.'],
       ['Durum kutusu', 'Tampon, çözünürlük ve takılma durumunu gösteren küçük kutu.']
@@ -29,13 +31,10 @@
     ['Yayın kontrolü', [
       ['Yayını düzelt', 'Oynatıcıyı toparlar; takılmışsa canlıya atlatıp yeniden başlatır.'],
       ['Sonraki yayın', 'Hemen başka bir yayına geçer.'],
-      ['Yayın: 160p kalite', 'Veri/CPU tasarrufu için yayını en düşük kaliteye sabitler.'],
-      ['FPS Boost', 'Sayfanın gereksiz işini azaltır: animasyon/geçiş, bulanıklık ve gölge efektlerini kapatır, ana yayın dışındaki önizleme videolarını durdurur. Yayın, ses, Drops ve Level bot etkilenmez. İstersen "sohbeti gizle" de açılır; kareler durum kutusunda canlı FPS olarak görünür.'],
-      ['Video filtresi', 'Videoyu loş/koyu/gri yapar ya da gizler (yayın akmaya devam eder, drop/XP etkilenmez).']
+      ['Yayın: 160p kalite', 'Veri/CPU tasarrufu için yayını en düşük kaliteye sabitler.']
     ]],
     ['Ekstra', [
       ['Kick Adblock', 'Sayfadaki reklam ve sponsor bannerlarını gizler.'],
-      ['Click to Pause', 'Videoya tıklayınca yayını duraklatır.'],
       ['Koordinat seçici', 'Ekranda bir nokta/kare seçip koordinatını verir; pencere konumlarını ayarlamak için kullanılır.']
     ]],
     ['Pencereler ve ayarlar', [

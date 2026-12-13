@@ -102,7 +102,7 @@
       const now = Date.now();
       const claimed = D.phase === 'claimed' || (D.claimedUntil && now < D.claimedUntil);
       const reset = D.claimedUntil && now < D.claimedUntil ? D.claimedUntil : D.endsAt;
-      if (reset && reset > now) a2 = '<b>' + hhmm(reset) + ' · ' + dur(reset - now) + '</b>';
+      if (claimed && reset && reset > now) a2 = '<i>yenilenme</i> <b>' + hhmm(reset) + '</b>';
       if (claimed) {
         cls = 'ok'; pct = 100; a1 = ''; // v1.3.105: "✓ Alındı" yazısı kaldırıldı (yeşil çerçeve + süre yeterli)
         tip = 'Günlük ödül alındı' + (D.reward ? ' · ' + D.reward + (D.rarity ? ' (' + D.rarity + ')' : '') : '');
@@ -113,7 +113,13 @@
       } else if (D.threshold > 0 && D.progress != null) {
         pct = Math.max(0, Math.min(100, Math.round((D.progress / D.threshold) * 100)));
         if (pct >= 100) { cls = 'ready'; a1 = 'Hazır — alınıyor'; tip = 'Günlük ödül hazır'; }
-        else { const rem = Math.max(0, D.threshold - D.progress); a1 = pct + '% · ' + D.progress + '/' + D.threshold + ' dk'; tip = 'Günlük ödül ' + D.progress + '/' + D.threshold + ' dk · kalan ~' + rem + ' dk'; }
+        else {
+          const rem = Math.max(0, D.threshold - D.progress);
+          a1 = rem + ' dk kaldı · %' + pct;
+          a2 = '<i>talep</i> <b>~' + hhmm(now + rem * 60000) + '</b>';
+          tip = 'Günlük ödül ' + D.progress + '/' + D.threshold + ' dk · kalan ~' + rem + ' dk · tahmini talep ' + hhmm(now + rem * 60000) +
+            (reset && reset > now ? ' · yenilenme ' + hhmm(reset) + ' (' + dur(reset - now) + ')' : '') + (D.src === 'panel' ? ' · kaynak: Kick paneli' : D.src === 'api' ? ' · kaynak: Kick API' : '');
+        }
       }
     }
     el.className = cls;
@@ -127,14 +133,33 @@
   }
 
   let t = 0;
+  let mo = null;
   const loop = () => { try { update(); } catch (_) {} };
+  function startMo() {
+    if (mo || !on()) return;
+    let q = 0;
+    // v1.3.156: body subtree yerine daha seyrek + sadece ring yokken tetikle (Brave/sohbet yoğun sayfalarda kilit riski azaltıldı)
+    mo = new MutationObserver(() => {
+      if (q || document.getElementById(ID)) return;
+      q = setTimeout(() => { q = 0; if (on() && !document.getElementById(ID)) loop(); }, 800);
+    });
+    try {
+      mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
+    } catch (_) {}
+  }
+  function stopMo() {
+    if (mo) { try { mo.disconnect(); } catch (_) {} mo = null; }
+  }
   (KC.settingsReady || Promise.resolve()).then(() => {
     loop();
     t = setInterval(loop, 1500);
-    try { KC.on('setting:daily_ring', loop); } catch (_) {}
-    // Kick sayfası düğmeyi yeniden çizerse hemen tekrar tak
-    let q = 0;
-    new MutationObserver(() => { if (q) return; q = setTimeout(() => { q = 0; if (!document.getElementById(ID)) loop(); }, 300); })
-      .observe(document.body || document.documentElement, { childList: true, subtree: true });
+    if (on()) startMo();
+    try {
+      KC.on('setting:daily_ring', () => {
+        loop();
+        if (on()) startMo();
+        else stopMo();
+      });
+    } catch (_) {}
   });
 })();

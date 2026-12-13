@@ -3,7 +3,8 @@
 
   /**
    * CSS-only filters — zero per-frame JS, no canvas.
-   * hide: opacity 0 (stream still plays for drops)
+   * hide: opacity 0 + visibility hidden (stream STILL plays — drops/XP unaffected)
+   * Asla pause() çağrılmaz.
    */
   const PRESETS = {
     off: { filter: '', hide: false },
@@ -77,9 +78,11 @@
       return;
     }
     const sels = [
+      'video-player video',
+      'video.vjs-tech',
       'video#video-player',
       'video[src]',
-      '#video-player',
+      'main video',
       '[data-testid="video-player"] video',
       '.video-player video',
       'div[class*="player"] video',

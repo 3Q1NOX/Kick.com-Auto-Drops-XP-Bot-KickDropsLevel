@@ -117,43 +117,13 @@ body.kc-adblock-on [class*="SidebarAd" i] {
     }
   }
 
-  // ── Click to Pause ──
-  function clickPauseOn() {
-    return !!KC.settings?.click_to_pause;
-  }
-
-  // Greasy Fork "Kick.com Ad Blocker, Viewer Count & Click to Pause" (v4.20) mantığı:
-  // sadece doğrudan #video-player öğesine tıklanırsa ve oynuyorsa duraklat.
-  // Hiç play()/ses/propagation müdahalesi yok (kontrol çubuğu, ses kaydırıcısı vb. etkilenmez).
-  function onVideoClick(e) {
-    if (!clickPauseOn()) return;
-    const video = document.getElementById('video-player');
-    if (!video || e.target !== video) return;
-    if (!video.paused) { KC._ownPauseAt = Date.now(); KC._ownPauseWho = 'Click to Pause'; video.pause(); }
-  }
-
-  let clickBound = false;
-  function startClickPause() {
-    if (clickBound) return;
-    document.addEventListener('click', onVideoClick, true);
-    clickBound = true;
-  }
-  function stopClickPause() {
-    if (!clickBound) return;
-    document.removeEventListener('click', onVideoClick, true);
-    clickBound = false;
-  }
-
   function sync() {
     if (adblockOn()) startAdblock();
     else stopAdblock();
-    if (clickPauseOn()) startClickPause();
-    else stopClickPause();
   }
 
   KC.settingsReady.then(() => {
     sync();
     KC.on('setting:kick_adblock', sync);
-    KC.on('setting:click_to_pause', sync);
   });
 })();

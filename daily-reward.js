@@ -1,4 +1,4 @@
-/* Kick Günlük Ödül (Daily Reward) otomatik alma — API tabanlı (v1.3.88)
+/* Kick Günlük Ödül (Daily Reward) otomatik alma — API tabanlı (v1.3.88 · gerçek ilerleme v1.3.109, pasif dinleme v1.3.110)
  * Düğmeye tıklamaz. Kick'in kendi web API'sini kullanır:
  *   GET  https://web.kick.com/api/v1/gamification/challenges           → recurrence:"daily" olanın durumu
  *        status: "in_progress" | "claimable" | "claimed"
@@ -21,6 +21,8 @@
   let nextAt = 0;
   const st = { phase: 'init', remainingMin: null, reward: null, rarity: null, claimedUntil: 0, err: '',
     threshold: null, progress: null, endsAt: 0, lastCheckAt: 0, lastClaimAt: 0 };
+  const AKEY = 'kcDailyAnchor';
+  let anchor = null; // Kick panelinden okunan "X dk daha izleyin" çapası {rem, thr, at, watched, tick}
   const events = []; // HUD için son olaylar (en yeni önce)
   function ev(msg, lvl) { events.unshift({ t: Date.now(), lvl: lvl || 'info', msg: String(msg) }); if (events.length > 12) events.length = 12; }
 
@@ -41,6 +43,84 @@
   }
   function saveState() {
     try { localStorage.setItem(KEY, JSON.stringify({ claimedUntil: st.claimedUntil, reward: st.reward, rarity: st.rarity, lastClaimAt: st.lastClaimAt })); } catch (_) {}
+  }
+
+  /* ---- v1.3.109: gerçek ilerleme ----
+   * Kick'in API'si 'condition.progress' alanını geç/0 verebiliyor; Kick'in kendi paneli ise "46 dakika daha izleyin" yazıyor.
+   * Panel açıkken o metni okuyup çapa (anchor) yapıyoruz; çapadan sonra video OYNARKEN geçen süreyi düşüyoruz.
+   * Gösterilen ilerleme = max(API, çapa). Talep yine sadece API 'claimable' olunca yapılır. */
+  function loadAnchor() {
+    try { const a = JSON.parse(localStorage.getItem(AKEY) || 'null'); if (a && Number.isFinite(a.rem) && Number.isFinite(a.at)) anchor = a; } catch (_) {}
+  }
+  function saveAnchor() { try { if (anchor) localStorage.setItem(AKEY, JSON.stringify(anchor)); else localStorage.removeItem(AKEY); } catch (_) {} }
+  function anchorValid() {
+    if (!anchor) return false;
+    const age = Date.now() - anchor.at;
+    if (age > 24 * 3600000) return false;
+    if (st.endsAt && anchor.at < st.endsAt - 24 * 3600000 - 60000) return false; // önceki günün çapası
+    return true;
+  }
+  const anchorRem = () => (anchorValid() ? Math.max(0, anchor.rem - (anchor.watched || 0) / 60000) : null);
+
+  function parsePanel(t) {
+    let m = t.match(/(?:(\d+)\s*(?:saat|sa|hours?|hrs?|h)\b[\s,]*)?(\d+)\s*(?:dakika|dk|minutes?|mins?)\s*(?:daha|more)/i);
+    if (!m) m = t.match(/(?:daha|more)\s*(?:(\d+)\s*(?:saat|hours?)[\s,]*)?(\d+)\s*(?:dakika|dk|minutes?|mins?)/i);
+    if (!m) { const e = t.match(/(\d+)\s*more\s*(?:minutes?|mins?)/i); return e ? Number(e[1]) : null; }
+    const v = (Number(m[1]) || 0) * 60 + Number(m[2]);
+    return Number.isFinite(v) ? v : null;
+  }
+  function scrapePanel() {
+    try {
+      const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => (n.nodeValue && n.nodeValue.length < 120 && /daha\s*izle|more\b.*claim|izleyin|to claim/i.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
+      });
+      let n;
+      while ((n = w.nextNode())) {
+        const v = parsePanel(n.nodeValue);
+        if (v != null) return v;
+      }
+    } catch (_) {}
+    return null;
+  }
+  function anchorTick() {
+    try {
+      if (document.visibilityState !== 'hidden' || true) {
+        const rem = scrapePanel();
+        const now = Date.now();
+        if (rem != null && !claimedNow()) {
+          const cur = anchorRem();
+          if (cur == null || Math.abs(cur - rem) >= 1) {
+            anchor = { rem, thr: st.threshold || 60, at: now, watched: 0, tick: now };
+            saveAnchor();
+          }
+        }
+        if (anchorValid()) {
+          const playing = Array.prototype.some.call(document.querySelectorAll('video'), (v) => !v.paused && !v.ended && v.readyState >= 2);
+          if (playing) {
+            anchor.watched = (anchor.watched || 0) + Math.min(Math.max(0, now - (anchor.tick || now)), 10000);
+            anchor.tick = now;
+            saveAnchor();
+          } else anchor.tick = now;
+        }
+      }
+    } catch (_) {}
+  }
+  /* birleşik ilerleme: tüm HUD/halka/dashboard buradan okur */
+  function merged() {
+    const thr = st.threshold || (anchorValid() ? anchor.thr : null) || null;
+    const api = Number.isFinite(st.progress) ? st.progress : null;
+    const ar = anchorRem();
+    const ap = thr != null && ar != null ? thr - ar : null;
+    let progress = null, src = null;
+    if (api != null) { progress = api; src = 'api'; }
+    if (ap != null && (progress == null || ap > progress)) { progress = ap; src = 'panel'; }
+    let rem = null, eta = 0;
+    if (thr != null && progress != null) {
+      progress = Math.max(0, Math.min(thr, progress));
+      rem = Math.max(0, Math.ceil(thr - progress));
+      eta = Date.now() + rem * 60000;
+    }
+    return { threshold: thr, progress: progress != null ? Math.floor(progress) : null, remainingMin: rem, etaAt: eta, src };
   }
   const claimedNow = () => st.claimedUntil && Date.now() < st.claimedUntil;
 
@@ -83,8 +163,53 @@
     const w = ch && ch.winner;
     if (w) { st.reward = winnerName(w) || st.reward; st.rarity = w.rarity || st.rarity; }
     st.remainingMin = null;
+    anchor = null; saveAnchor();
     saveState();
   }
+
+
+  /* ---- v1.3.110: Kick'in kendi isteklerini dinleyerek (page-hook → postMessage) paneli açmadan süreyi yakala ---- */
+  const seenUrl = {};
+  const MAXMIN = 24 * 60;
+  function walk(o, fn, d) {
+    if (!o || typeof o !== 'object' || (d || 0) > 6) return;
+    fn(o);
+    for (const k in o) { const v = o[k]; if (v && typeof v === 'object') walk(v, fn, (d || 0) + 1); }
+  }
+  function setAnchor(rem, why) {
+    if (!Number.isFinite(rem) || rem < 0 || rem > MAXMIN || claimedNow()) return;
+    const cur = anchorRem();
+    if (cur != null && Math.abs(cur - rem) < 1) return;
+    anchor = { rem, thr: st.threshold || 60, at: Date.now(), watched: 0, tick: Date.now(), via: why };
+    saveAnchor();
+  }
+  function onGami(url, json) {
+    try {
+      const path = String(url).replace(/^https?:\/\/[^/]+/, '');
+      if (!seenUrl[path]) { // keşif: her yeni uç nokta için ham yanıtın özeti hata günlüğüne (ne döndüğünü görmek için)
+        seenUrl[path] = 1;
+        let raw = ''; try { raw = JSON.stringify(json); } catch (_) {}
+        log('info', 'Kick isteği ' + path + ' → ' + raw.slice(0, 700));
+      }
+      walk(json, (o) => {
+        if (o.recurrence === 'daily' && o.condition) { // günlük challenge nesnesi
+          const th = Number(o.condition.threshold), pg = Number(o.condition.progress);
+          if (Number.isFinite(th)) st.threshold = th;
+          if (Number.isFinite(pg) && pg > (Number.isFinite(st.progress) ? st.progress : -1)) st.progress = pg;
+        }
+        for (const k in o) {
+          const v = o[k];
+          if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+          if (/^(remaining|left|minutes_?left|remaining_?minutes?|mins?_?left)$/i.test(k) || /remaining.*min|min.*remaining/i.test(k)) setAnchor(v, k);
+          else if (/remaining.*(sec|seconds)|(sec|seconds).*remaining|seconds?_?left/i.test(k)) setAnchor(Math.ceil(v / 60), k);
+        }
+      });
+    } catch (_) {}
+  }
+  window.addEventListener('message', (e) => {
+    const d = e && e.data;
+    if (d && d.source === 'kickcontrol-gami' && e.source === window) onGami(d.url, d.json);
+  });
 
   function schedule(ms) {
     const d = Math.max(1000, Math.min(Number.isFinite(ms) ? ms : IDLE_MS, MAX_SLEEP_MS));
@@ -146,12 +271,12 @@
         return schedule(st.claimedUntil - Date.now());
       }
       if (ch.status === 'in_progress') {
-        const c = ch.condition || {};
-        const rem = Math.max(0, (Number(c.threshold) || 0) - (Number(c.progress) || 0));
+        const M = merged();
         st.phase = 'progress';
-        st.remainingMin = rem;
-        ev('Kontrol: ' + (Number(c.progress) || 0) + '/' + (Number(c.threshold) || 0) + ' dk · kalan ~' + rem + ' dk');
-        return schedule(Math.min(IDLE_MS, Math.max(NEAR_MS, rem * 60000)));
+        st.remainingMin = M.remainingMin;
+        ev('Kontrol: ' + (M.progress != null ? M.progress : '?') + '/' + (M.threshold != null ? M.threshold : '?') + ' dk · kalan ~' + (M.remainingMin != null ? M.remainingMin : '?') + ' dk · kaynak: ' + (M.src || '—'));
+        const rem = M.remainingMin != null ? M.remainingMin : 15;
+        return schedule(rem <= 1 ? NEAR_MS : Math.min(IDLE_MS, Math.max(NEAR_MS, rem * 30000)));
       }
       throw new Error('bilinmeyen durum: ' + ch.status);
     } catch (e) {
@@ -179,7 +304,7 @@
     switch (st.phase) {
       case 'claimed': return 'Alındı' + (st.reward ? ' · ' + st.reward : '');
       case 'claiming': return 'Alınıyor…';
-      case 'progress': return st.remainingMin ? 'Kalan ~' + st.remainingMin + ' dk' : 'Hazır olmak üzere';
+      case 'progress': { const M = merged(); return M.remainingMin ? 'Kalan ~' + M.remainingMin + ' dk' : 'Hazır olmak üzere'; }
       case 'error': return 'Hata — tekrar denenecek';
       case 'nologin': return 'Giriş yapılmamış';
       case 'none': return 'Bulunamadı';
@@ -187,7 +312,7 @@
     }
   };
   KC.dailyRewardCheck = () => { ev('Elle kontrol istendi'); schedule(500); };
-  KC.getDailyRewardDetail = () => ({ ...st, enabled: enabled(), nextAt, events: events.slice() });
+  KC.getDailyRewardDetail = () => { const M = merged(); return { ...st, threshold: M.threshold, progress: M.progress, remainingMin: st.phase === 'progress' ? M.remainingMin : st.remainingMin, etaAt: M.etaAt, src: M.src, enabled: enabled(), nextAt, events: events.slice() }; };
   KC.dailyRewardInfo = () => ({ ...st, nextCheck: nextAt ? new Date(nextAt).toISOString() : null, claimedUntilISO: st.claimedUntil ? new Date(st.claimedUntil).toISOString() : null });
 
   const wake = () => { if (document.visibilityState !== 'hidden' && !running && enabled()) schedule(2000); };
@@ -195,7 +320,8 @@
   window.addEventListener('online', wake);
 
   const start = () => {
-    loadState();
+    loadState(); loadAnchor();
+    anchorTick(); setInterval(anchorTick, 5000);
     if (claimedNow()) { st.phase = 'claimed'; schedule(st.claimedUntil - Date.now()); }
     else schedule(5000 + Math.floor(Math.random() * 4000));
   };

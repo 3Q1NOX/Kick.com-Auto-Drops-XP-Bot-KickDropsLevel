@@ -3,6 +3,8 @@ const DEFAULTS = {
   anti_stuck: true,
   bg_watch: true,
   no_mute: true,
+  drop_activity: true,
+  aggressive_presence: false,
   drops_enabled: false,
   drops_selected: [],
   drops_auto_claim: true,
@@ -17,7 +19,6 @@ const DEFAULTS = {
   ui_collapsed: false,
   panel_opacity: 95,
   hud_compact: true,
-  video_filter: 'off',
   switch_log: [],
   terms_accepted: false,
   level_xp_hud: true,
@@ -31,8 +32,6 @@ const DEFAULTS = {
   ui_collapsed: false,
   stall_guard: true,
   quality_160: false,
-  fps_boost: false,
-  fps_hide_chat: false,
   min_viewers: 10,
   col_accent: '#4296f9',
   col_bg: '#0f0f0f',
@@ -63,7 +62,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 // Keep tabs "awake" helper when bg_watch / drops / level active
-chrome.alarms.create('kc-keepalive', { periodInMinutes: 1 });
+// v1.3.146: keepalive + bg-nudge (uyku / uzun arka plan donması)
+chrome.alarms.create('kc-keepalive', { periodInMinutes: 0.5 }); // v1.3.169: 30 sn
 chrome.alarms.create('kc-drops-poll', { periodInMinutes: 1 });
 function pingKickTabs(type) {
   chrome.tabs.query({ url: 'https://kick.com/*' }, (tabs) => {
@@ -75,9 +75,10 @@ function pingKickTabs(type) {
 }
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'kc-keepalive') {
-    chrome.storage.local.get(['bg_watch', 'drops_enabled', 'level_bot'], (s) => {
-      if (!s.bg_watch && !s.drops_enabled && !s.level_bot) return;
-      pingKickTabs('kc:keepalive');
+    chrome.storage.local.get(['bg_watch', 'drops_enabled', 'level_bot', 'aggressive_presence'], (s) => {
+      if (!s.bg_watch && !s.drops_enabled && !s.level_bot && !s.aggressive_presence) return;
+      // v1.3.193: tek mesaj — keepalive + nudge birleştirildi (2 listener yerine 1)
+      pingKickTabs('kc:keepalive-nudge');
     });
   }
   if (alarm.name === 'kc-drops-poll') {
@@ -94,6 +95,17 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
     chrome.tabs.sendMessage(tabId, { type: 'kc:drops-poll' }).catch(() => {});
   }
 });
+
+// v1.3.151: tarayıcı penceresi alta inince / focus kaybında nudge
+try {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    chrome.storage.local.get(['bg_watch', 'drops_enabled', 'level_bot', 'aggressive_presence'], (s) => {
+      if (!s.bg_watch && !s.drops_enabled && !s.level_bot && !s.aggressive_presence) return;
+      // Her kick sekmesine play + presence
+      pingKickTabs('kc:bg-nudge');
+    });
+  });
+} catch (_) {}
 
 
 // ── Ağ yedeği: sayfadan "Failed to fetch" alan istekleri arka plan servisi yapar (CORS'a takılmaz) ──

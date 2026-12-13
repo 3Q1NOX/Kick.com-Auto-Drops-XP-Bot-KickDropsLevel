@@ -1,9 +1,12 @@
 (function () {
   const KC = (window.KickControl = window.KickControl || {});
 
-  const TICK_MS = 2000;
-  const RELOAD_MIN_GAP_MS = 90 * 1000;
-  const RELOAD_MAX = 2; // 10 dk içinde (sadece elle / çok agresif)
+  // v1.3.156: farm açıkken 2.5 sn, kapalıyken 5 sn — ana thread yükü azaltıldı
+  const TICK_MS_FARM = 2500;
+  const TICK_MS_IDLE = 5000;
+  let currentTickMs = TICK_MS_FARM;
+  const RELOAD_MIN_GAP_MS = 45 * 1000;
+  const RELOAD_MAX = 8; // v1.3.181: EMPTY siyah ekran için 10 dk içinde daha fazla soft reload
   const RELOAD_WINDOW_MS = 10 * 60 * 1000;
   const RELOAD_KEY = 'kc_stall_reloads';
   // Farm modunda uzun yükleme takılmasında kontrollü soft reload (max 2 / 10dk)
@@ -12,17 +15,21 @@
     const n = parseFloat(KC.settings && KC.settings[k]);
     return isFinite(n) && n >= lo ? Math.min(hi, n) : d;
   };
-  const stage1Ms = () => numSet('stall_t1', 4, 2, 30) * 1000;   // takılma → boşluk atla / oynat
-  const stage2Ms = () => Math.max(numSet('stall_t2', 12, 4, 60) * 1000, stage1Ms() + 1000);   // yeniden oynat (pause YOK)
-  const stage3Ms = () => Math.max(numSet('stall_t3', 20, 6, 120) * 1000, stage2Ms() + 1000);  // son çare: güçlü soft onarım
-  const coolMs = () => numSet('stall_cool', 15, 5, 120) * 1000;        // oto canlıya-geç arası bekleme
+  // v1.3.172: varsayılan eşikler yükseltildi — agresif hardReplay player'ı öldürüyordu
+  const stage1Ms = () => numSet('stall_t1', 15, 2, 30) * 1000;  // v1.3.187: 8→15 sn fallback
+  const stage2Ms = () => Math.max(numSet('stall_t2', 40, 4, 60) * 1000, stage1Ms() + 2000);  // v1.3.187: 20→40 sn fallback
+  const stage3Ms = () => Math.max(numSet('stall_t3', 40, 10, 120) * 1000, stage2Ms() + 3000);  // son çare: soft onarım
+  const coolMs = () => numSet('stall_cool', 25, 5, 120) * 1000;        // oto canlıya-geç arası bekleme
   const marginSec = () => numSet('stall_margin', 3, 1, 10);            // canlıya atlarken bırakılan tampon payı
   const qpauseMs = () => numSet('stall_qpause', 15, 0, 60) * 1000;     // kalite menüsü sonrası onarım duraklaması
   const autoReload = () => !(KC.settings && KC.settings.stall_reload === false); // uzun takılmada sayfa yenile (farm)
+  // v1.3.172: stage3 sonrası cooldown — aynı takılmada tekrar tekrar hardReplay yok
+  let stage3CooldownUntil = 0;
 
   let timer = null;
   let dbgTimer = null;
-  const pageStartAt = Date.now();
+  let pageStartAt = Date.now(); // v1.3.167: let — SPA kanal değişiminde sıfırlanır
+  let lastPathname = location.pathname || '';
   let lastTime = -1;
   let lastFrames = -1;
   let lastProgressAt = Date.now();
@@ -32,13 +39,49 @@
   let toastTimer = null;
   let resizeTimer = null;
   let lastAutoFixAt = 0;
+  // v1.3.167: kanal / SPA navigasyonu sonrası yükleme grace (siyah ekranda erken müdahale yok)
+  const BOOT_GRACE_MS = 30000; // v1.3.185: 15→30 sn (yayın yüklenmesi beklensin)
+  function inBootGrace() {
+    return Date.now() - pageStartAt < BOOT_GRACE_MS;
+  }
+  function onChannelNav(reason) {
+    try {
+      pageStartAt = Date.now();
+      lastProgressAt = Date.now();
+      lastTime = -1;
+      lastFrames = -1;
+      lastVideo = null;
+      stageDone = 0;
+      try { deadSince = 0; deadStep = 0; } catch (_) {}
+      lastBgPlayAt = 0;
+      try {
+        recover._apiPending = false;
+        recover._apiLive = undefined;
+        recover._reloading = false;
+      } catch (_) {}
+      stallLog('info', 'kanal navigasyonu · durum sıfırlandı (' + (reason || 'path') + ')', null, 0);
+    } catch (_) {}
+  }
+  function watchPath() {
+    try {
+      const p = location.pathname || '';
+      if (p !== lastPathname) {
+        lastPathname = p;
+        onChannelNav('spa-path');
+      }
+    } catch (_) {}
+  }
+  try {
+    setInterval(watchPath, 800);
+    window.addEventListener('popstate', () => onChannelNav('popstate'));
+  } catch (_) {}
 
   // v1.3.78: Kick'te kalite (veya başka bir oynatıcı menüsü) seçilince oynatıcı tamponu boşaltıp yeniden yükler.
   // Bu doğal duraksamada onarıcı / otomatik canlıya-geç araya girip seek-play yapınca donma uzuyordu →
   // menü tıklamasından sonra 15 sn boyunca otomatik müdahale yok.
   let qualityBusyUntil = 0;
   function qualityBusy() { return Date.now() < qualityBusyUntil; }
-  KC.qualityBusy = qualityBusy; // fps-boost vb. diğer betikler de kalite geçişinde karışmasın
+  KC.qualityBusy = qualityBusy; // diğer betikler de kalite geçişinde karışmasın
 
   // v1.3.85: video neden duraklatıldı? Kaynağı hata günlüğüne yaz
   let lastUserInputAt = 0, lastPauseMsgAt = 0, lastPauseMsg = null, lastPauseLogAt = 0;
@@ -61,16 +104,82 @@
       setTimeout(() => {
         try {
           const now = Date.now();
+          // v1.3.141: Kick captureGesture / onVideoPlay / applyRPC sıkça anlık pause atıyor.
+          // 200ms sonra video zaten oynuyorsa (paused=false + readyState≥3) bu gürültü — WARN spam'ini kes.
+          const recovered = !v.paused && !v.ended && (v.readyState || 0) >= 3;
+          const isKickInternal =
+            lastPauseMsg &&
+            now - lastPauseMsgAt < 2000 &&
+            /captureGesture|onVideoPlay|applyRPC/.test(String(lastPauseMsg.stack || ''));
+          // Sağlıklı anlık pause: tamamen sustur (gerçek donma maybeLogFreeze ile yazılır)
+          if (recovered && isKickInternal) {
+            if (now - lastPauseLogAt < 12000) return;
+            lastPauseLogAt = now;
+            return;
+          }
           if (now - lastPauseLogAt < 3000) return;
           lastPauseLogAt = now;
           const userAgo = lastUserInputAt ? Math.round((now - lastUserInputAt) / 1000) : -1;
           let who;
           if (KC._ownPauseAt && now - KC._ownPauseAt < 1500) who = 'eklenti (' + (KC._ownPauseWho || '?') + ')';
           else if (userAgo >= 0 && userAgo < 2) who = 'kullanıcı (tıklama/tuş)';
-          else if (lastPauseMsg && now - lastPauseMsgAt < 1500) who = 'sayfa/oynatıcı kodu: ' + lastPauseMsg.stack;
+          let autoplayPol = false;
+          if (lastPauseMsg && now - lastPauseMsgAt < 1500 && /captureGesture/.test(String(lastPauseMsg.stack)) && !(KC._userGestured || (navigator.userActivation && navigator.userActivation.hasBeenActive))) {
+            autoplayPol = true;
+            who = 'Kick oynatıcısı · otomatik oynatma politikası (captureGesture, sayfada henüz tıklama yok) — eklenti sessiz oynatmayı deniyor';
+          }
+          else if (lastPauseMsg && now - lastPauseMsgAt < 1500) {
+            who = 'sayfa/oynatıcı kodu: ' + lastPauseMsg.stack;
+            if (/onVideoPlay/.test(String(lastPauseMsg.stack)) && v.readyState < 3) who += ' [Kick, yeterli veri yokken play\'i duraklattı — tampon boş]';
+          }
           else who = 'tarayıcı (JS çağrısı yok: sekme gizli / ses-oynatma politikası olabilir)';
-          stallLog('warn', 'video duraklatıldı · kaynak=' + who + ' · sekme=' + (inBackground() ? 'arka plan' : 'ön plan') +
-            ' · son kullanıcı etkileşimi=' + (userAgo < 0 ? 'yok' : userAgo + ' sn önce'), v, 0);
+          if (autoplayPol) { try { KC._userGestured = true; if (v.paused && !v.ended) { try { clickPlayOverlay && clickPlayOverlay(); } catch (_) {} playSafe(v); } } catch (_) {} } // v1.3.184
+
+          // v1.3.147: farm açıkken Kick applyRPC / tarayıcı pause → video hâlâ paused ise geri oynat
+          // (log'daki ana sorun: arka planda applyRPC pause, izleme 6sn'de kalıyor)
+          const isApplyRpc =
+            lastPauseMsg &&
+            now - lastPauseMsgAt < 2500 &&
+            /applyRPC/.test(String(lastPauseMsg.stack || ''));
+          const userJustClicked = userAgo >= 0 && userAgo < 2;
+          if (
+            farming() &&
+            v.paused &&
+            !v.ended &&
+            !userJustClicked &&
+            (isApplyRpc || autoplayPol || isKickInternal || !lastPauseMsg)
+          ) {
+            // Ana video veya büyük video ise dene; küçük reklam/preview atla
+            let w = 0, h = 0;
+            try {
+              const r = v.getBoundingClientRect();
+              w = r.width || 0;
+              h = r.height || 0;
+            } catch (_) {}
+            if (w >= 80 && h >= 45) {
+              const delays = isApplyRpc ? [150, 600, 2000, 5000] : [300, 1200, 4000]; // v1.3.184: daha hızlı
+              delays.forEach((d) => {
+                setTimeout(() => {
+                  try {
+                    if (!farming()) return;
+                    if (!v.paused || v.ended) return;
+                    // Kullanıcı arada tıkladıysa dokunma
+                    if (lastUserInputAt && Date.now() - lastUserInputAt < 2000) return;
+                    playSafe(v);
+                    lastBgPlayAt = Date.now();
+                  } catch (_) {}
+                }, d);
+              });
+            }
+          }
+
+          // recovered + normal + kickInternal → info; tampon sorunu veya gerçek donma → warn
+          // v1.3.190: cause=NORMAL iken de info — sorun_yok tanısıyla WARN spam anlamsız
+          const _snap190 = stallSnap(v, 0);
+          const _isNormal = /^NORMAL/i.test(_snap190);
+          const lvl = (autoplayPol && !v.paused) || recovered || (isKickInternal && _isNormal) ? 'info' : 'warn';
+          stallLog(lvl, 'video duraklatıldı · kaynak=' + who + ' · sekme=' + (inBackground() ? 'arka plan' : 'ön plan') +
+            ' · son kullanıcı etkileşimi=' + (userAgo < 0 ? 'yok' : userAgo + ' sn önce') + ' · hedef=' + (getVideo() === v ? 'ana video' : 'BAŞKA video'), v, 0);
         } catch (_) {}
       }, 200);
     }, true);
@@ -89,14 +198,111 @@
     if (KC.settings && KC.settings.stall_bg_idle === false) return false;
     return inBackground() || Date.now() < bgGraceUntil;
   }
+  function isEmptyDeadVideo(v) {
+    try {
+      if (!v) return true;
+      return (
+        (v.readyState || 0) <= 1 &&
+        !(v.buffered && v.buffered.length) &&
+        (Number(v.currentTime) || 0) < 0.5
+      );
+    } catch (_) {
+      return true;
+    }
+  }
+
   function rafBeat() {
     const now = performance.now();
     if (now - lastRafAt > 1500) {
-      // arka plandan döndü: bayat ölçümleri sıfırla, kısa süre bekle
-      bgGraceUntil = Date.now() + fgGraceMs();
-      lastProgressAt = Date.now();
-      stageDone = 0;
-      try { autoLagTick._lt = -1; } catch (_) {}
+      // arka plandan / alta indikten sonra geri dönüş
+      const awayMs = now - lastRafAt;
+      let v = null;
+      try {
+        v = getVideo();
+      } catch (_) {}
+      const empty = isEmptyDeadVideo(v);
+
+      // v1.3.165: EMPTY ise uzun grace + lastProgressAt sıfırlama YOK
+      // (eski kod 10–26 sn grace + stalled=0 → siyah ekranda "her şey yolunda" sanılıyordu)
+      if (empty) {
+        bgGraceUntil = Date.now() + 1200;
+        // stalled sayılsın diye ilerleme zamanını geri al
+        lastProgressAt = Math.min(lastProgressAt, Date.now() - Math.min(awayMs, 60000));
+        stageDone = 0;
+        deadSince = 0;
+        deadStep = 0;
+        try {
+          autoLagTick._lt = -1;
+        } catch (_) {}
+        stallLog(
+          'warn',
+          'ön plana dönüş · EMPTY oynatıcı (away≈' + Math.round(awayMs / 1000) + 's) → kurtarma',
+          v,
+          Date.now() - lastProgressAt
+        );
+        // v1.3.169: kademeli kurtarma — arka plan medya öldürmesinde play yetmez, reload şart
+        setTimeout(() => {
+          try {
+            if (!farming()) return;
+            const vv = getVideo();
+            if (!vv || vv.ended) return;
+            try { clickPlayOverlay(); } catch (_) {}
+            try {
+              const box = document.querySelector('video-player') || document.querySelector('[class*="video-player" i]');
+              if (box) box.click();
+            } catch (_) {}
+            playSafe(vv);
+          } catch (_) {}
+        }, 300);
+        setTimeout(() => {
+          try {
+            if (!farming() || inBackground()) return;
+            if (!isEmptyDeadVideo(getVideo())) return;
+            playSafe(getVideo());
+            try { clickPlayOverlay(); } catch (_) {}
+          } catch (_) {}
+        }, 2500);
+        // v1.3.181: 12 sn sonra hâlâ EMPTY → soft reload (siyah ekranda daha hızlı çıkış)
+        setTimeout(() => {
+          try {
+            if (!farming() || inBackground()) return;
+            const vv = getVideo();
+            if (!isEmptyDeadVideo(vv)) return;
+            if (!reloadAllowed()) {
+              stallLog('warn', 'ön plan EMPTY · reload limit — bekleniyor', vv, 0);
+              // limit doluysa hemen kanal değiştir, siyah ekranda bekleme
+              try {
+                if (KC.settings?.level_bot && typeof KC._goNextLive === 'function') {
+                  KC._goNextLive('fg-empty-limit');
+                } else if (KC.settings?.drops_enabled && typeof KC.forceDropSwitch === 'function') {
+                  KC.forceDropSwitch();
+                }
+              } catch (_) {}
+              return;
+            }
+            stallLog('warn', 'ön plan EMPTY · soft reload (25s sonra hâlâ boş)', vv, 0);
+            location.reload();
+          } catch (_) {}
+        }, 25000);
+      } else {
+        // Sağlıklı dönüş: kısa grace (max 4 sn ekstra)
+        const extra = awayMs > 60000 ? 4000 : awayMs > 15000 ? 2000 : 0;
+        bgGraceUntil = Date.now() + Math.min(fgGraceMs(), 4000) + extra;
+        lastProgressAt = Date.now();
+        stageDone = 0;
+        try {
+          autoLagTick._lt = -1;
+        } catch (_) {}
+        if (awayMs > 15000) {
+          setTimeout(() => {
+            try {
+              if (!farming()) return;
+              const vv = getVideo();
+              if (vv && vv.paused && !vv.ended) playSafe(vv);
+            } catch (_) {}
+          }, 500);
+        }
+      }
     }
     lastRafAt = now;
     requestAnimationFrame(rafBeat);
@@ -129,16 +335,62 @@
   }
 
   function getVideo() {
-    return (
-      document.getElementById('video-player') ||
-      document.querySelector(
-        'video#video-player, video[data-testid="video-player"], video.vjs-tech, video[src], video'
-      )
-    );
+    // v1.3.117: birden fazla <video> olabilir — ana yayını seç (en büyük / oynayan / bitmemiş)
+    try {
+      const list = [];
+      document.querySelectorAll('video-player video, video.vjs-tech, main video, video').forEach((v) => {
+        if (!(v instanceof HTMLVideoElement)) return;
+        let w = 0, h = 0;
+        try {
+          const r = v.getBoundingClientRect();
+          w = r.width || 0;
+          h = r.height || 0;
+        } catch (_) {}
+        if (w < 80 && h < 80) return;
+        list.push(v);
+      });
+      if (!list.length) return null;
+      list.sort((a, b) => {
+        const score = (v) => {
+          let w = 0, h = 0;
+          try {
+            const r = v.getBoundingClientRect();
+            w = r.width || 0;
+            h = r.height || 0;
+          } catch (_) {}
+          let sc = w * h;
+          if (!v.ended) sc += 1e7;
+          if (!v.paused) sc += 5e6;
+          if ((Number(v.currentTime) || 0) > 1) sc += 1e5;
+          if (v.readyState >= 2) sc += 1e4;
+          return sc;
+        };
+        return score(b) - score(a);
+      });
+      return list[0];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** Canlı sayfada video.ended bazen yanlış true (HLS segment / kalite değişimi) */
+  function looksReallyEnded(v) {
+    if (!v) return true;
+    if (!v.ended) return false;
+    try {
+      if (!v.paused && (Number(v.currentTime) || 0) > 0) return false;
+      if (v.buffered && v.buffered.length > 0) {
+        const end = v.buffered.end(v.buffered.length - 1);
+        if (end > (Number(v.currentTime) || 0) + 0.3) return false;
+      }
+      const liveTxt = (document.body && document.body.innerText) || '';
+      if (/\bLIVE\b/.test(liveTxt) || /\bCanlı\b/.test(liveTxt)) return false;
+    } catch (_) {}
+    return true;
   }
 
   function farming() {
-    return !!(KC.settings?.level_bot || KC.settings?.anti_stuck || KC.settings?.drops_enabled);
+    return !!(KC.settings?.level_bot || KC.settings?.anti_stuck || KC.settings?.drops_enabled || KC.settings?.aggressive_presence);
   }
 
   function toast(msg) {
@@ -182,6 +434,58 @@
 
   function playSafe(v) {
     try {
+      // v1.3.156: video.load() KALDIRILDI — Amazon IVS / MediaSource oynatıcıyı öldürüyordu (siyah ekran + sekme kilitlenmesi).
+      // EMPTY player için sadece play + overlay tık + canplay bekleme yeterli.
+      // v1.3.167: EMPTY/siyah ekranda overlay tık + canplay bekle (load() yok)
+      const emptyish =
+        v &&
+        !v.ended &&
+        ((v.readyState || 0) <= 1 ||
+          (!(v.buffered && v.buffered.length) && (Number(v.currentTime) || 0) < 0.5));
+      if (emptyish) {
+        try { clickPlayOverlay(); } catch (_) {}
+        if (!v.__kcWaitPlayEmpty) {
+          v.__kcWaitPlayEmpty = true;
+          let done = false;
+          const go = () => {
+            if (done) return;
+            done = true;
+            v.__kcWaitPlayEmpty = false;
+            try { v.removeEventListener('canplay', go); } catch (_) {}
+            try { v.removeEventListener('loadeddata', go); } catch (_) {}
+            try {
+              if (v.ended) return;
+              if (typeof KC.resumeVideo === 'function') KC.resumeVideo(v);
+              else v.play().catch(() => {});
+            } catch (_) {}
+          };
+          try { v.addEventListener('canplay', go); } catch (_) {}
+          try { v.addEventListener('loadeddata', go); } catch (_) {}
+          setTimeout(go, 6000);
+        }
+        // Hemen de bir play dene (bazen canplay gelmez ama play işe yarar)
+        try {
+          if (typeof KC.resumeVideo === 'function') KC.resumeVideo(v);
+          else v.play().catch(() => {});
+        } catch (_) {}
+        return;
+      }
+      // v1.3.127: Kick oynatıcısı yeterli veri yokken (readyState<3) play'i kendisi duraklatıyor (onVideoPlay→pause).
+      // Boş tamponda zorla play() = oynat/duraklat çekişmesi. Veri gelince (canplay) bir kez oynat; 8 sn'de gelmezse zorla.
+      if (v && v.paused && !v.ended && v.readyState < 3 && lastPauseMsg && /onVideoPlay/.test(String(lastPauseMsg.stack)) && Date.now() - lastPauseMsgAt < 6000) {
+        if (!v.__kcWaitPlay) {
+          v.__kcWaitPlay = true;
+          let done = false;
+          const go = () => {
+            if (done) return; done = true; v.__kcWaitPlay = false;
+            try { v.removeEventListener('canplay', go); } catch (_) {}
+            try { if (v.paused && !v.ended) { if (typeof KC.resumeVideo === 'function') KC.resumeVideo(v); else v.play().catch(() => {}); } } catch (_) {}
+          };
+          v.addEventListener('canplay', go);
+          setTimeout(go, 8000);
+        }
+        return;
+      }
       if (typeof KC.resumeVideo === 'function') { KC.resumeVideo(v); return; }
       const p = v.play();
       if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -337,7 +641,9 @@
       if (c && c.effectiveType && /2g|slow-2g/i.test(c.effectiveType)) return 'AG_YAVAS (netType=' + c.effectiveType + ')';
     } catch (_) {}
     // HTMLMediaElement.networkState: 0 EMPTY, 1 IDLE, 2 LOADING, 3 NO_SOURCE
-    if (ns === 2) return 'AG_YUKLENIYOR (networkState=LOADING — veri bekleniyor, internet/CDN)';
+    // v1.3.125: canlı yayında (MSE/HLS) networkState her zaman LOADING'dir; tampon doluysa bu ağ sorunu DEĞİL
+    if (ns === 2 && rs >= 3 && lag < 2) return 'NORMAL (networkState=LOADING canlı yayında olağan; tampon dolu, readyState=' + rs + ')';
+    if (ns === 2) return 'AG_YUKLENIYOR (networkState=LOADING + tampon az — internet/CDN)';
     if (ns === 3) return 'KAYNAK_YOK (NO_SOURCE — yayın koptu?)';
     if (rs <= 1 && lag < 0.3) return 'TAMPON_BOS (muhtemel internet/CDN — buffer underrun)';
     if (rs <= 2 && lag < 0.5) return 'TAMPON_AZ (buffer az — internet veya sunucu yavaş)';
@@ -387,7 +693,9 @@
     const net = netSnap();
     const alive = playerAlive(v);
     let hint = '';
-    if (/AG_YAVAS|TAMPON_BOS|TAMPON_AZ|AG_YUKLENIYOR|INTERNET_YOK/i.test(cause)) {
+    if (/^NORMAL/i.test(cause)) {
+      hint = 'IPUCU=sorun_yok';
+    } else if (/AG_YAVAS|TAMPON_BOS|TAMPON_AZ|AG_YUKLENIYOR|INTERNET_YOK/i.test(cause)) {
       hint = 'IPUCU=internet_veya_CDN';
     } else if (/YEREL_TAKILMA|SEKME_ARKA_PLAN/i.test(cause)) {
       hint = 'IPUCU=internet_degil_yerel_veya_sekme';
@@ -429,7 +737,8 @@
     } catch (_) {}
   }
 
-  // Anlık + uzun donma: eşik başına 1 log / 10–15 sn
+  // Anlık + uzun donma logları
+  // v1.3.159: ölü EMPTY player'da spam kesildi (12sn → 90–180sn cooldown)
   const stallWatchLogAt = { s15: 0, s3: 0, s4: 0, s8: 0, s15b: 0, s25: 0 };
   let wasFrozen = false;
   let freezeStartedAt = 0;
@@ -437,16 +746,19 @@
   function maybeLogFreeze(v, stalledMs) {
     if (!v || v.ended) return;
     const now = Date.now();
+    const alive = playerAlive(v);
+    // Ölü/EMPTY player: log aralığını çok aç (x139 spam önlemi)
+    const cool = alive ? 12000 : stalledMs >= 25000 ? 180000 : 90000;
 
     // Anlık takılma başlangıcı (≥1.5s)
     if (stalledMs >= 1500 && !wasFrozen) {
       wasFrozen = true;
       freezeStartedAt = now - stalledMs;
-      if (now - (stallWatchLogAt.s15 || 0) > 8000) {
+      if (now - (stallWatchLogAt.s15 || 0) > (alive ? 8000 : 60000)) {
         stallWatchLogAt.s15 = now;
         stallLog(
           'info',
-          'anlık takılma başladı (≥1.5s) · player düşmedi=' + (playerAlive(v) ? 'evet' : 'hayır'),
+          'anlık takılma başladı (≥1.5s) · player düşmedi=' + (alive ? 'evet' : 'hayır'),
           v,
           stalledMs
         );
@@ -462,13 +774,13 @@
     ];
     for (const [ms, key, lvl, label] of thresholds) {
       if (stalledMs < ms) continue;
-      if (now - (stallWatchLogAt[key] || 0) < 12000) continue;
+      if (now - (stallWatchLogAt[key] || 0) < cool) continue;
       stallWatchLogAt[key] = now;
       stallLog(
         lvl,
         label +
           ' · playerDustu=' +
-          (playerAlive(v) ? 'HAYIR' : 'EVET') +
+          (alive ? 'HAYIR' : 'EVET') +
           ' · onarıcı=' +
           (enabled() ? 'açık' : 'kapalı') +
           ', auto=' +
@@ -482,9 +794,19 @@
   function maybeLogRecover(v) {
     if (!wasFrozen) return;
     const dur = freezeStartedAt ? Date.now() - freezeStartedAt : 0;
+    // v1.3.164: hâlâ EMPTY ise "takılma bitti" yazma
+    try {
+      if (
+        v &&
+        (v.readyState || 0) < 2 &&
+        (Number(v.currentTime) || 0) < 0.5
+      ) {
+        return;
+      }
+    } catch (_) {}
     wasFrozen = false;
     freezeStartedAt = 0;
-    if (dur < 1200) return; // çok kısa hitch loglanmasın
+    if (dur < 1200) return;
     try {
       stallLog(
         'info',
@@ -498,7 +820,42 @@
   }
 
   function recover(v, stalledMs) {
-    if (qualityBusy() || bgIdle()) { lastProgressAt = Date.now(); stageDone = 0; return; }
+    if (qualityBusy()) { lastProgressAt = Date.now(); stageDone = 0; return; }
+    // v1.3.150: arka planda ağır seek/reload yok AMA ölü player / pause artık yok sayılmıyor
+    // Eski kod lastProgressAt sıfırlıyordu → saatlerce EMPTY video stage=0 kalıyordu
+    if (bgIdle()) {
+      try {
+        if (!farming() || !v || v.ended) {
+          // farm kapalı: stall sayacını şişirme
+          lastProgressAt = Date.now();
+          stageDone = 0;
+          return;
+        }
+        const dead =
+          (v.readyState || 0) < 2 ||
+          (!(v.buffered && v.buffered.length) && (Number(v.currentTime) || 0) < 0.5);
+        if (v.paused || dead) {
+          playSafe(v);
+          lastBgPlayAt = Date.now();
+          // Play overlay / Kick play düğmesi
+          try {
+            if (dead && stalledMs > 15000) {
+              const btn = document.querySelector(
+                'button[aria-label*="Play" i], button[aria-label*="Oynat" i], .vjs-play-control, [data-testid*="play" i]'
+              );
+              if (btn && typeof btn.click === 'function') btn.click();
+            }
+          } catch (_) {}
+        }
+        // v1.3.150: lastProgressAt SIFIRLAMA — ölü yayında stalled birikir; dönüşte stage çalışsın
+        // Sadece sağlıklı pause+play denemesinde hafif ileri al
+        if (!dead && v.paused === false) {
+          lastProgressAt = Date.now();
+          stageDone = 0;
+        }
+      } catch (_) {}
+      return;
+    }
     const loadingStuck =
       (v.readyState < 2 && !v.ended) ||
       (spinnerOnVideo(v) && stalledMs > 6000);
@@ -538,8 +895,11 @@
           if (q) preF = q.totalVideoFrames;
         }
       } catch (_) { preOk = false; }
-      stallLog('error', 'stage4 soft-reload planlandı (uzun yükleme takılması)', v, stalledMs);
-      KCwarn('[KC] stall-guard: soft reload after loading stall');
+      // v1.3.164: KCwarn/console.warn KULLANMA — Brave uzantı "Hatalar" paneline yazar
+      stallLog('info', 'stage4 soft-reload planlandı (uzun yükleme takılması)', v, stalledMs);
+      try {
+        console.log('[KC] stall-guard: soft reload after loading stall');
+      } catch (_) {}
       setTimeout(() => {
         try {
           const vv = getVideo();
@@ -581,7 +941,15 @@
             location.reload();
           } else {
             recover._reloading = false;
-            stallLog('warn', 'stage4 reload reddedildi (limit doldu)', vv, 0);
+            stallLog('warn', 'stage4 reload reddedildi (limit doldu) → kanal değişimi', vv, 0);
+            // v1.3.161: limit dolunca siyah ekranda kalma — level/drops ile çık
+            try {
+              if (KC.settings?.level_bot && typeof KC._goNextLive === 'function') {
+                KC._goNextLive('stall-reload-limit');
+              } else if (KC.settings?.drops_enabled && typeof KC.forceDropSwitch === 'function') {
+                KC.forceDropSwitch();
+              }
+            } catch (_) {}
           }
         } catch (err) {
           // Doğrulama hatasında İPTAL ET — hata durumunda sayfayı yenileme
@@ -641,10 +1009,20 @@
     }
 
     if (stalledMs >= stage3Ms() && stageDone < 3) {
+      // v1.3.172: cooldown içindeyse stage3 atla — recovery döngüsü kırma
+      if (Date.now() < stage3CooldownUntil) {
+        if (stageDone < 2) {
+          stageDone = 2;
+          playSafe(v);
+          try { clickPlayOverlay(); } catch (_) {}
+        }
+        return;
+      }
       stageDone = 3;
+      stage3CooldownUntil = Date.now() + 45000;
       lastStageName = '3:hard';
       toast('Yayın takıldı — oynatıcı yeniden başlatılıyor…');
-      stallLog('error', 'stage3 hardReplay', v, stalledMs);
+      stallLog('warn', 'stage3 hardReplay', v, stalledMs);
       // v1.3.44: pause() YOK — sağlıklı yayını durdurmasın
       hardReplay(v);
       // v1.3.70: 1.5 sn sonraki tekrar denemeden önce durum doğrula —
@@ -780,12 +1158,15 @@
     const loading = spinnerOnVideo(v) || (!v.paused && v.readyState < 3);
     let statusClass = 'ok';
     let statusText = 'Akıyor';
-    if (v.ended) {
+    if (looksReallyEnded(v)) {
       statusClass = 'bad';
       statusText = 'Yayın bitti';
     } else if (v.error) {
       statusClass = 'bad';
       statusText = 'Oynatma hatası';
+    } else if (v.ended && !v.paused) {
+      statusClass = 'ok';
+      statusText = 'Akıyor';
     } else if (v.paused && !farming()) {
       statusClass = 'warn';
       statusText = 'Duraklatıldı';
@@ -824,7 +1205,8 @@
     } catch (_) {}
 
     let playTxt = v.paused ? 'Duraklatılmış' : 'Oynuyor';
-    if (v.ended) playTxt = 'Bitti';
+    if (looksReallyEnded(v)) playTxt = 'Bitti';
+    else if (v.ended) playTxt = 'Oynuyor';
     if (v.muted) playTxt += ' · sessiz';
 
     const rows = [];
@@ -1350,8 +1732,13 @@
       lastVideo = v;
       lastTime = -1;
       lastFrames = -1;
-      lastProgressAt = now;
       stageDone = 0;
+      // v1.3.164: EMPTY yeni video'yu anında "ilerliyor" sayma (sahte takılma bitti)
+      const emptyNew =
+        (v.readyState || 0) < 2 &&
+        !(v.buffered && v.buffered.length) &&
+        (Number(v.currentTime) || 0) < 0.5;
+      lastProgressAt = emptyNew ? now - 8000 : now;
     }
     if (v.ended) return false;
     const t = Number(v.currentTime) || 0;
@@ -1360,8 +1747,19 @@
       const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
       if (q) frames = q.totalVideoFrames;
     } catch (_) {}
-    const advanced = lastTime < 0 || Math.abs(t - lastTime) > 0.05;
     const framesAdvanced = frames >= 0 && lastFrames >= 0 && frames > lastFrames;
+    // İlk örnek: sadece gerçek oynatma (t>0.3 veya frame artışı) ilerleme sayılır
+    if (lastTime < 0) {
+      lastTime = t;
+      lastFrames = frames;
+      if (!v.paused && (t > 0.3 || framesAdvanced)) {
+        lastProgressAt = now;
+        return true;
+      }
+      return false;
+    }
+    // v1.3.164: min 0.2 sn fark (0.05 seek gürültüsü "ilerleme" olmasın)
+    const advanced = Math.abs(t - lastTime) > 0.2;
     lastFrames = frames;
     if (!v.paused && (advanced || framesAdvanced)) {
       lastTime = t;
@@ -1377,6 +1775,29 @@
   }
 
   function tick() {
+    // v1.3.167: ilk 15 sn (SPA nav sonrası da) — ağır onarım yok; sadece soft play
+    // Siyah ekran yüklenirken erken stage/reload/kanal-değiş yayını öldürüyordu
+    if (inBootGrace()) {
+      try {
+        watchPath();
+        dismissChatRules();
+        const v0 = getVideo();
+        if (v0 && farming() && !v0.ended) {
+          const empty0 =
+            (v0.readyState || 0) <= 1 &&
+            !(v0.buffered && v0.buffered.length) &&
+            (Number(v0.currentTime) || 0) < 0.5;
+          // Yükleme sırasında sadece nazik play + overlay; hard recover yok
+          if ((v0.paused || empty0) && Date.now() - lastBgPlayAt > 4000) {
+            lastBgPlayAt = Date.now();
+            try { clickPlayOverlay(); } catch (_) {}
+            playSafe(v0);
+          }
+          observeProgress(v0);
+        }
+      } catch (_) {}
+      return;
+    }
     dismissChatRules();
     const v = getVideo();
     if (!dbgTimer && dbgEl) updateDebug(null, 0); // kutu kapalıysa temizle
@@ -1404,13 +1825,104 @@
     try { maybeLogFreeze(v, stalledMs); } catch (_) {}
 
     if (!enabled()) return;
-    // Arka planda tarayıcı videoyu kendisi durdurabilir → her tikte play() ile kavga etme (15 sn'de bir dene)
-    if (v.paused && farming() && (!bgIdle() || Date.now() - lastBgPlayAt > 15000)) { lastBgPlayAt = Date.now(); playSafe(v); }
+    // v1.3.150: farm + (paused VEYA ölü player) → play dene
+    // Arka plan 8sn, ön plan 5sn — applyRPC pause + EMPTY player
+    const playGap = bgIdle() ? 3500 : 4000; // v1.3.179: arka planda daha sık play (siyah ekran)
+    const deadVid =
+      (v.readyState || 0) < 2 ||
+      (!(v.buffered && v.buffered.length) && (Number(v.currentTime) || 0) < 0.5);
+    if (farming() && (v.paused || deadVid) && !v.ended && Date.now() - lastBgPlayAt > playGap) {
+      lastBgPlayAt = Date.now();
+      playSafe(v);
+    }
+
+    // v1.3.152: ölü oynatıcı (paused + veri yok + t≈0) kurtarma — Kick applyRPC ile durdurup bir daha yüklemiyor
+    try { deadPlayerRescue(v, stalledMs); } catch (_) {}
 
     // Otomatik onarım kapalıysa sadece izle + log; elle "Yayını düzelt" yine çalışır
     if (!autoOn()) return;
 
     recover(v, stalledMs);
+  }
+
+  // v1.3.156: oynatıcı ölü kalırsa (paused/readyState<=1/tampon yok/t<0.5) kademeli kurtarma:
+  //   25 sn → Kick'in oynat düğmesine tık, 50 sn → play (load() yok), 90 sn → sayfa yenile (sadece stall_reload + önplan)
+  let deadSince = 0, deadStep = 0;
+  function deadPlayerRescue(v, stalledMs) {
+    if (!farming() || !v || v.ended || !isLivePage()) { deadSince = 0; deadStep = 0; return; }
+    // v1.3.167: boot/SPA grace sırasında ölü sayma — Kick player henüz hydrate oluyor
+    if (inBootGrace()) { deadSince = 0; deadStep = 0; return; }
+    const dead = (v.readyState || 0) <= 1 && !(v.buffered && v.buffered.length) && (Number(v.currentTime) || 0) < 0.5;
+    if (!dead) { deadSince = 0; deadStep = 0; return; }
+    const now = Date.now();
+    if (!deadSince) { deadSince = now; deadStep = 0; return; }
+    const dt = now - deadSince;
+    if (lastUserInputAt && now - lastUserInputAt < 5000) return;
+
+    // v1.3.181: EMPTY/siyah ekran — daha erken ve agresif kurtarma
+    // 12s play, 22s soft reload (160p dokunulmaz), 45s zorunlu reload, limit doluysa kanal değiş
+
+    if (dt > 25000 && deadStep < 1) {
+      deadStep = 1;
+      stallLog('warn', 'ölü oynatıcı · 25 sn veri yok → oynat düğmesine tıklanıyor', v, stalledMs);
+      try { clickPlayOverlay(); } catch (_) {}
+      try {
+        const box = document.querySelector('video-player') || document.querySelector('[class*="video-player" i]');
+        if (box) box.click();
+      } catch (_) {}
+      playSafe(v);
+    } else if (dt > 45000 && deadStep < 2) {
+      deadStep = 2;
+      // v1.3.182: 160p AYARINI KAPATMA — kullanıcı açık tutuyorsa bırak; sadece soft reload
+      // Eski path 160p'yi zorla kapatıyordu → kalite toggle + player yeniden init = donma
+      stallLog('warn', 'ölü oynatıcı · 45 sn veri yok → soft reload (160p dokunulmaz)', v, stalledMs);
+      try { clickPlayOverlay(); } catch (_) {}
+      setTimeout(() => { try { playSafe(v); } catch (_) {} }, 400);
+      setTimeout(() => {
+        try {
+          const vv = getVideo();
+          if (!vv || (vv.readyState || 0) > 1 || (Number(vv.currentTime) || 0) >= 0.5) return;
+          if (!inBackground() && reloadAllowed()) {
+            stallLog('warn', 'ölü oynatıcı · soft reload (EMPTY 22s, 160p korunur)', vv, stalledMs);
+            setTimeout(() => { try { location.reload(); } catch (_) {} }, 300);
+          }
+        } catch (_) {}
+      }, 1500);
+    } else if (dt > 80000 && deadStep < 3) {
+      deadStep = 3;
+      const emptyDead =
+        (v.readyState || 0) <= 1 &&
+        !(v.buffered && v.buffered.length) &&
+        (Number(v.currentTime) || 0) < 0.5;
+      // EMPTY'de stall_reload ayarına bakmadan reload dene
+      const allowReload = !inBackground() && reloadAllowed();
+      if (allowReload) {
+        stallLog(
+          'error',
+          'ölü oynatıcı · 80 sn veri yok → sayfa yenileniyor (EMPTY zorunlu)',
+          v,
+          stalledMs
+        );
+        setTimeout(() => {
+          try { location.reload(); } catch (_) {}
+        }, 300);
+      } else if (emptyDead) {
+        stallLog('error', 'ölü oynatıcı · reload yok/limit → kanal değişimi deneniyor', v, stalledMs);
+        try {
+          if (KC.settings?.level_bot && typeof KC._goNextLive === 'function') {
+            KC._goNextLive('stall-empty');
+          } else if (KC.settings?.drops_enabled && typeof KC.forceDropSwitch === 'function') {
+            KC.forceDropSwitch();
+          }
+        } catch (_) {}
+        // 90 sn sonra tekrar dene (eski 180sn çok uzundu)
+        setTimeout(() => {
+          try {
+            if (deadStep >= 3) deadStep = 1;
+          } catch (_) {}
+        }, 90000);
+      }
+    }
   }
 
   // Pencere boyutu değişince kısa süre sonra hızlı kontrol
@@ -1432,10 +1944,19 @@
     }, 600);
   }
 
+  function desiredTickMs() {
+    try {
+      return farming() ? TICK_MS_FARM : TICK_MS_IDLE;
+    } catch (_) {
+      return TICK_MS_IDLE;
+    }
+  }
+
   function start() {
     if (timer) return;
     lastProgressAt = Date.now();
-    timer = setInterval(tick, TICK_MS);
+    currentTickMs = desiredTickMs();
+    timer = setInterval(tick, currentTickMs);
     window.addEventListener('resize', onResize);
   }
 
@@ -1445,12 +1966,29 @@
     window.removeEventListener('resize', onResize);
   }
 
+  // Farm aç/kapa olunca interval’ı güncelle (v1.3.156)
+  function resyncTick() {
+    try {
+      const want = desiredTickMs();
+      if (!timer || want === currentTickMs) return;
+      clearInterval(timer);
+      currentTickMs = want;
+      timer = setInterval(tick, currentTickMs);
+    } catch (_) {}
+  }
+  try {
+    ['drops_enabled', 'level_bot', 'bg_watch', 'aggressive_presence', 'stall_guard'].forEach((k) => {
+      KC.on && KC.on('setting:' + k, resyncTick);
+    });
+  } catch (_) {}
+
 
   // Lightweight progress tracker for HUD even when stall_guard is off
   let snapLastT = -1;
   let snapLastProgressAt = Date.now();
 
   function pageOfflineHint() {
+    // v1.3.118: tüm body taranmaz (sohbet "offline" yazısı yanlış alarm)
     try {
       const norm = (s) =>
         String(s || '')
@@ -1458,8 +1996,24 @@
           .replace(/ı/g, 'i')
           .replace(/İ/g, 'i')
           .replace(/\s+/g, ' ');
-      const text = norm((document.body && document.body.innerText) || '').slice(0, 3500);
-      return /\b(cevrim\s*disi|offline)\b/.test(text);
+      const sels = [
+        '[data-testid*="offline"]',
+        '[class*="offline"]',
+        'main [class*="Offline"]'
+      ];
+      for (const sel of sels) {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        const t = norm(el.textContent || '');
+        if (/\b(cevrim\s*disi|offline|hosting)\b/.test(t)) return true;
+      }
+      // Sadece ana player civarı kısa metin
+      const main = document.querySelector('main');
+      if (main) {
+        const t = norm((main.innerText || '').slice(0, 800));
+        if (/\b(cevrim\s*disi|currently offline|is offline)\b/.test(t) && !/\blive\b/.test(t)) return true;
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -1515,12 +2069,15 @@
     const loading = spinnerOnVideo(v) || (!v.paused && v.readyState < 3);
     let statusClass = 'ok';
     let statusText = 'Akıyor';
-    if (v.ended) {
+    if (looksReallyEnded(v)) {
       statusClass = 'bad';
       statusText = 'Yayın bitti';
     } else if (v.error) {
       statusClass = 'bad';
       statusText = 'Oynatma hatası';
+    } else if (v.ended && !v.paused) {
+      statusClass = 'ok';
+      statusText = 'Akıyor';
     } else if (v.paused && !farming()) {
       statusClass = 'warn';
       statusText = 'Duraklatıldı';
@@ -1554,7 +2111,8 @@
     } catch (_) {}
 
     let playTxt = v.paused ? 'Duraklatılmış' : 'Oynuyor';
-    if (v.ended) playTxt = 'Bitti';
+    if (looksReallyEnded(v)) playTxt = 'Bitti';
+    else if (v.ended) playTxt = 'Oynuyor';
     if (v.muted) playTxt += ' · sessiz';
 
     let resTxt = '—';
@@ -1582,7 +2140,7 @@
 
   // Durum kutusu: kendi hızlı zamanlayıcısı (500 ms) — açılınca anında çizilir
   function renderDebugNow() {
-    try { const v = getVideo(); updateDebug(v, stalledFor(v)); } catch (_) {}
+    try { if (inBackground()) return; const v = getVideo(); updateDebug(v, stalledFor(v)); } catch (_) {}
   }
   function startDebug() {
     if (dbgTimer) return;

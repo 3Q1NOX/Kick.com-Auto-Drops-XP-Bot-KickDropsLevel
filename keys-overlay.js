@@ -20,7 +20,7 @@
   const STATE = {
     drops_enabled: 'drops_enabled', level_bot: 'level_bot', level_xp_hud: 'level_xp_hud',
     anti_stuck: 'anti_stuck', stall_guard: 'stall_guard', kick_adblock: 'kick_adblock',
-    click_to_pause: 'click_to_pause', fps_boost: 'fps_boost', dash: 'dash_open', keys_overlay: 'keys_overlay_open'
+    dash: 'dash_open', keys_overlay: 'keys_overlay_open'
   };
   const ON_BY_DEFAULT = ['anti_stuck', 'stall_guard', 'kick_adblock'];
   const isOn = (k) => {

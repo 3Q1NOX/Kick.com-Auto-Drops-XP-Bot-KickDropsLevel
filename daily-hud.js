@@ -97,7 +97,11 @@
     }
 
     const rows = [];
-    if (D.phase === 'progress' && D.remainingMin != null) rows.push(line('Kalan izleme', '~' + D.remainingMin + ' dk'));
+    if (D.phase === 'progress' && D.remainingMin != null) {
+      rows.push(line('Kalan izleme', D.remainingMin + ' dk'));
+      rows.push(line('Tahmini talep', hhmm(now + D.remainingMin * 60000), 'warn'));
+      if (D.src) rows.push(line('Veri kaynağı', D.src === 'panel' ? 'Kick paneli (canlı)' : 'Kick API'));
+    }
     if (D.phase === 'claimable' || D.phase === 'claiming') rows.push(line('Durum', 'Hazır', 'warn'));
     if (D.nextAt && D.enabled) rows.push(line('Sonraki kontrol', D.nextAt > now ? dur(D.nextAt - now) + ' sonra' : 'şimdi'));
     const reset = D.claimedUntil && now < D.claimedUntil ? D.claimedUntil : D.endsAt;
@@ -143,7 +147,7 @@
       if (e.target.closest('[data-dract="check"]')) { try { KC.dailyRewardCheck && KC.dailyRewardCheck(); } catch (_) {} setTimeout(render, 700); }
     });
     last = ''; render();
-    timer = setInterval(render, 1000);
+    timer = setInterval(() => { if (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground()) return; render(); }, 1000);
   }
   function close() { clearInterval(timer); timer = 0; const el = get(); if (el) el.remove(); }
 

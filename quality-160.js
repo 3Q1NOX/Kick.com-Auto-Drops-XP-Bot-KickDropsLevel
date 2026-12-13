@@ -1,98 +1,95 @@
 (function () {
-  // Kalite SABİT 160p. Asıl iş page-hook.js içinde (m3u8 yeniden yazımı) yapılır ve
-  // sayfa yüklenir yüklenmez aktiftir. Bu dosya yalnızca hook'a hatırlatma yapar ve
-  // video hâlâ yüksek çözünürlükte açıldıysa menüden 160p'yi seçmeyi dener.
+  // Kalite SABİT 160p — asıl iş page-hook.js (m3u8 rewrite + IVS worker sarmalama).
+  // v1.3.158: menü tıklama YOK (donduruyordu). Açılınca page-hook bir kez soft reload yapar.
+  // Kapalıyken Worker'a hiç dokunulmaz → siyah ekran / kilit riski yok.
   const KC = (window.KickControl = window.KickControl || {});
   const CAP = 160;
-  let lastMenuTry = 0;
-  let highSince = 0;
-  let menuTries = 0; // v1.3.44: ayar menüsünü sayfa başına en fazla 2 kez aç (yayını bölmesin)
 
-  const enabled = () => KC.settings?.quality_160 !== false;
+  const enabled = () => KC.settings?.quality_160 === true;
 
   function ping() {
     const h = enabled() ? CAP : null;
-    try { localStorage.setItem('kc_q160_off', h ? '0' : '1'); } catch (_) {}
-    try { window.postMessage({ source: 'kickcontrol-quality', maxHeight: h, pref: h ? String(h) : 'auto' }, '*'); } catch (_) {}
+    try {
+      if (h) localStorage.setItem('kc_q160_on', '1');
+      else {
+        localStorage.removeItem('kc_q160_on');
+        localStorage.setItem('kc_q160_off', '1');
+      }
+    } catch (_) {}
+    try {
+      window.postMessage(
+        { source: 'kickcontrol-quality', maxHeight: h, pref: h ? String(h) : 'auto' },
+        '*'
+      );
+    } catch (_) {}
     try {
       const bc = new BroadcastChannel('kc-smart1080');
       bc.postMessage({ enabled: !!h, maxHeight: h });
-      try { bc.close(); } catch (_) {}
+      try {
+        bc.close();
+      } catch (_) {}
     } catch (_) {}
   }
 
   function getVideo() {
-    return document.getElementById('video-player') || document.querySelector('video');
-  }
-
-  // Sadece AÇIK bir kalite menüsünün içindeki öğelere dokunur (sayfadaki rastgele düğmelere değil)
-  function pickFromOpenMenu() {
-    const menus = document.querySelectorAll('[role="menu"], [role="listbox"]');
-    for (const menu of menus) {
-      const items = menu.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], button, div');
-      for (const el of items) {
-        if (el.children.length > 2) continue;
-        const txt = (el.textContent || '').trim();
-        if (/^160\s*p?(\b|$)/i.test(txt)) {
-          el.click();
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  function fallbackPick() {
-    if (!enabled()) { highSince = 0; return; }
-    const v = getVideo();
-    if (!v || v.paused || !v.videoHeight) { highSince = 0; return; }
-    if (v.videoHeight <= CAP + 40) { highSince = 0; return; } // zaten düşük
-    const now = Date.now();
-    if (!highSince) highSince = now;
-    if (now - highSince < 15000) return;       // hook'a önce şans ver
-    if (now - lastMenuTry < 90000) return;     // menüyü sık sık açma
-    if (menuTries >= 2) return;
-    menuTries++;
-    lastMenuTry = now;
-    const cog =
-      document.querySelector('.z-controls button[aria-haspopup="menu"]') ||
-      document.querySelector('button[aria-label="Settings"]') ||
-      document.querySelector('button[aria-label="settings"]');
-    if (!cog) return;
-    try { cog.click(); } catch (_) { return; }
-    setTimeout(() => {
-      let ok = pickFromOpenMenu();
-      if (!ok) {
-        // alt menü olabilir: "Kalite / Quality" satırına gir, sonra 160p ara
-        const menus = document.querySelectorAll('[role="menu"], [role="listbox"]');
-        outer: for (const menu of menus) {
-          for (const el of menu.querySelectorAll('[role="menuitem"], button, div')) {
-            if (el.children.length > 3) continue;
-            if (/^(quality|kalite)\b/i.test((el.textContent || '').trim())) {
-              try { el.click(); } catch (_) {}
-              break outer;
-            }
-          }
-        }
-        setTimeout(() => { ok = pickFromOpenMenu(); if (!ok) closeMenu(cog); }, 350);
-      }
-    }, 350);
-  }
-
-  function closeMenu(cog) {
     try {
-      if (document.querySelector('[role="menu"], [role="listbox"]')) {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const v =
+        document.querySelector('video-player video') ||
+        document.querySelector('video.vjs-tech') ||
+        document.querySelector('main video') ||
+        document.querySelector('video');
+      return v instanceof HTMLVideoElement ? v : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Açıkken video hâlâ yüksek çözünürlükteyse — sayfa başına en fazla 1 log (x311 spam önlemi)
+  let heightLogged = false;
+  function watchHeight() {
+    if (!enabled() || heightLogged) return;
+    try {
+      const v = getVideo();
+      if (!v || !v.videoHeight) return;
+      heightLogged = true;
+      if (v.videoHeight > 200) {
+        if (typeof KC.elog === 'function') {
+          KC.elog(
+            'info',
+            'quality',
+            '160p açık ama videoHeight=' +
+              v.videoHeight +
+              ' (playlist’te ≤160 yoksa en düşük kademe; BANDWIDTH tahmini v1.3.159 — bir kez yenile)'
+          );
+        }
       }
     } catch (_) {}
   }
 
   KC.settingsReady.then(() => {
+    // Reload döngüsü koruması: az önce 160p için yenilendiyse bayrağı temizle
+    try {
+      if (sessionStorage.getItem('kc_q160_reload') === '1') {
+        sessionStorage.removeItem('kc_q160_reload');
+        window.__kcQ160Reloaded = true;
+      }
+    } catch (_) {}
+
     ping();
-    setTimeout(ping, 1000);
-    setTimeout(ping, 4000);
-    setInterval(() => { ping(); fallbackPick(); }, 8000);
-    KC.on('setting:quality_160', () => { highSince = 0; ping(); setTimeout(ping, 300); });
+    setTimeout(ping, 800);
+    setTimeout(ping, 3000);
+    setInterval(ping, 20000);
+    setTimeout(watchHeight, 10000);
+    setTimeout(watchHeight, 25000);
+
+    KC.on('setting:quality_160', () => {
+      heightLogged = false;
+      ping();
+      setTimeout(ping, 300);
+      if (enabled() && typeof KC.elog === 'function') {
+        KC.elog('info', 'quality', '160p açıldı — oynatıcı için sayfa bir kez yenilenecek');
+      }
+    });
   });
   KC.QUALITY_CAP = CAP;
 })();

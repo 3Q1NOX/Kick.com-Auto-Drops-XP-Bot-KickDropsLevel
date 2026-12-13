@@ -17,12 +17,12 @@
   const CAMPAIGNS_EP = CAMPAIGNS_EPS[0];
   const PROGRESS_EP = PROGRESS_EPS[0];
   const CLAIM_EP = CLAIM_EPS[0];
-  const TICK_MS = 4000;
-  const SWITCH_COOLDOWN_MS = 25000;
+  const TICK_MS = 3500; // v1.3.121: farm tick biraz sık
+  const SWITCH_COOLDOWN_MS = 35000; // v1.3.112: 25→35sn
   const CAMPAIGN_POLL_MS = 2 * 60 * 1000;
-  const CLAIM_POLL_MS = 20 * 1000; // ilerleme + claim sık
-  const BAD_NEED = 3;
-  const VIDEO_BAD_NEED = 8; // video takılması: ~32 sn onarma denemesinden sonra başka yayına geç
+  const CLAIM_POLL_MS = 5 * 1000; // v1.3.121: 10→5 sn — ilerleme/UI daha hızlı (DOM skip kasma yapmaz)
+  const BAD_NEED = 5; // v1.3.112: 3→5 (~20sn) gereksiz geçiş azalt
+  const VIDEO_BAD_NEED = 5; // v1.3.188: 4→5 — normal takılma ~17.5sn
   /** Max partner channels to probe live (DEDsafio etc. have 100+) */
   const MAX_FIXED_PROBE = 80;
   /** Concurrent live probes */
@@ -55,19 +55,35 @@
   /** son başarılı hedef yayın listesi (ağ hatasında kullanılır) */
   let lastGoodLives = { at: 0, list: [] };
   let netFailFlag = false;
+  /** v1.3.111c: yayın listesi isteklerinin kısa sonuçları (boş liste teşhisi) */
+  let liveDiag = [];
+  const diagUrl = (u) => String(u).replace('https://', '').replace(/\?.*$/, '').slice(0, 48);
   const QUAL_CACHE_MS = 15 * 60 * 1000;
   const LIVES_CACHE_MS = 10 * 60 * 1000;
   let lastClaimAt = 0;
   let claimInFlight = false;
+  /** v1.3.111b: farm kapalıyken izlenen yayın seçili drop'u sayıyor mu? */
+  let offQual = null; // { ok, reason, slug, at }
+  let offQualBusy = false;
   let lastClaimMsg = '';
   let goNextBusy = false;
   let tickBusy = false;
-  const claimedIds = new Set(); // reward ids claimed this session
+  const claimedIds = new Set(); // reward ids claimed / already-claimed seen this session
+  let claimedByUsCount = 0; // v1.3.160: sadece eklentinin bu oturumda başarıyla aldığı
   const claimWarned = new Set(); // 'ödülId:durum' — aynı claim hatası bir kez raporlanır
   const claimFailIds = new Map(); // rewardId -> { at, status } — avoid spam
   /** campaign ids where every reward is claimed — stop farming these */
   const completedCampaignIds = new Set();
   let progressByCampaign = {}; // id -> { progress_units, rewards[] }
+  /** önceki poll birimleri — artışta yanıp sönme */
+  let prevProgressSnap = {}; // cid -> units
+  // v1.3.126: "izliyorum ama drop ilerlemiyor" teşhisi
+  let lastAnyProgressAt = Date.now();
+  let stuckSince = 0;
+  let lastStuckLogAt = 0;
+  let lastPollOkAt = 0; // v1.3.128: son başarılı drops/progress sorgusu
+  let lastIncAt = 0;    // v1.3.128: önceki artış anı (artış aralığını görmek için)
+  let dropFlashQueue = []; // { cid, delta, name, at }
 
   function t(k, vars) {
     try {
@@ -98,6 +114,57 @@
     if (el) el.textContent = txt;
     const hs = document.getElementById('kc-dhud-status');
     if (hs) hs.textContent = txt;
+  }
+
+  /** v1.3.144: MAIN world activity — drops açıkken presence (controlling şart değil; ilerleme için)
+   *  controlling=false iken de video oynuyorsa presence devam etsin
+   *  v1.3.156: long-task sonrası _aggPausedUntil ile agresif presence geçici kapatılır */
+  let lastActivitySig = null;
+  let lastActivityAt = 0;
+  function syncActivityKeep(force) {
+    try {
+      const base =
+        !!KC.settings?.drops_enabled &&
+        KC.settings?.drop_activity !== false;
+      const aggWanted = base && !!KC.settings?.aggressive_presence;
+      const aggPaused = !!(KC._aggPausedUntil && Date.now() < KC._aggPausedUntil);
+      const aggressive = aggWanted && !aggPaused;
+      const sig = base ? (aggressive ? 'agg' : 'on') : 'off';
+      const now = Date.now();
+      // aynı imza olsa bile 30 sn'de bir yeniden gönder
+      if (!force && lastActivitySig === sig && now - lastActivityAt < 30000) return;
+      lastActivitySig = sig;
+      lastActivityAt = now;
+      const send = () => {
+        window.postMessage(
+          {
+            source: 'kickcontrol-activity',
+            enabled: base,
+            aggressive: aggressive,
+            intervalMs: aggressive ? 4000 : 6000  // v1.3.184: 5000/8000 → 4000/6000
+          },
+          '*'
+        );
+        // visibility spoof da farm ile senkron
+        try {
+          window.postMessage({ source: 'kickcontrol-bgwatch', enabled: base }, '*');
+        } catch (_) {}
+        if (base) {
+          // v1.3.184: her presence sinyalinde gesture flag yenile
+          try { KC._userGestured = true; } catch (_) {}
+          try { if (window.KickControl) window.KickControl._userGestured = true; } catch (_) {}
+        }
+      };
+      try {
+        if (typeof requestIdleCallback === 'function') {
+          requestIdleCallback(send, { timeout: 1200 });
+        } else {
+          setTimeout(send, 0);
+        }
+      } catch (_) {
+        send();
+      }
+    } catch (_) {}
   }
 
   function getDropsNowDoing() {
@@ -192,6 +259,7 @@
         return;
       }
       const list = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : [];
+      lastPollOkAt = Date.now();
       const auto = KC.settings?.drops_auto_claim !== false;
       let claimedNow = 0;
       let ready = 0;
@@ -205,6 +273,61 @@
           progress_units: progressUnits,
           rewards: rewards
         };
+        // v1.3.120: ilerleme arttıysa yanıp sönme kuyruğu
+        try {
+          const prevU = prevProgressSnap[cid];
+          if (prevU != null && progressUnits > prevU) {
+            const delta = progressUnits - prevU;
+            lastAnyProgressAt = Date.now();
+            stuckSince = 0;
+            try { setTimeout(() => { lastIncAt = lastAnyProgressAt; }, 0); } catch (_) {}
+            dropFlashQueue.push({
+              cid: cid,
+              delta: delta,
+              name: c.name || 'Drop',
+              at: Date.now()
+            });
+            try {
+              // v1.3.162: ilerleme log spam kes (x308) — kampanya başına en fazla 1 / 5 dk
+              if (typeof KC.elog === 'function') {
+                const lk = '__kcDropProgLog_' + cid;
+                const lastL = (window[lk] || 0);
+                if (Date.now() - lastL > 5 * 60 * 1000) {
+                  window[lk] = Date.now();
+                  KC.elog(
+                    'info',
+                    'drops',
+                    'İlerleme +' +
+                      delta +
+                      ' dk · ' +
+                      (c.name || cid) +
+                      ' · toplam=' +
+                      progressUnits +
+                      (lastIncAt
+                        ? ' · önceki artıştan beri=' +
+                          Math.round(((Date.now() - lastIncAt) / 60000) * 10) / 10 +
+                          ' dk'
+                        : '')
+                  );
+                }
+              }
+            } catch (_) {}
+          }
+          prevProgressSnap[cid] = progressUnits;
+          // host imzasını kır — % anında çizilsin
+          try {
+            const hosts = [
+              document.getElementById('kc-drops-list'),
+              document.getElementById('kc-camp-list'),
+              document.getElementById('kc-dhud-body')
+            ];
+            for (const h of hosts) {
+              if (!h) continue;
+              h.__kcCampSig = '';
+              h.__kcHtml = '';
+            }
+          } catch (_) {}
+        } catch (_) {}
 
         let allClaimed = rewards.length > 0;
         for (const rw of rewards) {
@@ -314,6 +437,7 @@
               claimedIds.add(rid);
               claimFailIds.delete(rid);
               claimedNow++;
+              claimedByUsCount++;
               lastClaimAt = Date.now();
               const name = rw.name || 'Drop';
               const camp = c.name || '';
@@ -454,10 +578,36 @@
   }
 
   function getVideo() {
-    return (
-      document.getElementById('video-player') ||
-      document.querySelector('video#video-player, video[src], video')
-    );
+    // v1.3.119: gerçek <video> — custom element currentTime vermez → yanlış "video-bad" geçişleri
+    try {
+      const list = [];
+      document.querySelectorAll('video-player video, video.vjs-tech, main video, video').forEach((v) => {
+        if (!(v instanceof HTMLVideoElement)) return;
+        let w = 0, h = 0;
+        try {
+          const r = v.getBoundingClientRect();
+          w = r.width || 0; h = r.height || 0;
+        } catch (_) {}
+        if (w < 40 && h < 40) return;
+        list.push(v);
+      });
+      if (!list.length) return null;
+      list.sort((a, b) => {
+        const sc = (v) => {
+          let w = 0, h = 0;
+          try { const r = v.getBoundingClientRect(); w = r.width || 0; h = r.height || 0; } catch (_) {}
+          let s = w * h;
+          if (!v.ended) s += 1e7;
+          if (!v.paused) s += 5e6;
+          if ((Number(v.currentTime) || 0) > 0.5) s += 1e5;
+          return s;
+        };
+        return sc(b) - sc(a);
+      });
+      return list[0];
+    } catch (_) {
+      return null;
+    }
   }
 
   function parseIso(s) {
@@ -625,46 +775,54 @@
     return all.every((c) => isCampaignFullyClaimed(c));
   }
 
-  /** Keep only ids that still exist; auto-pick today's Daily Drop when empty. */
+  /**
+   * Seçimi temizle: süresi biten id'leri at.
+   * v1.3.160: BOŞ seçimi KORU — kullanıcı kampanya seçmediyse / "Hiçbiri" dediyse
+   * Daily Drop otomatik eklenmesin (Dashboard'da "2 seçili" şikayeti).
+   * Sadece: önceden Daily Drop seçiliydi ve id gün değişince silindiyse, aynı isimli
+   * aktif Daily Drop'u bir kez bağla (isim sürekliliği).
+   */
   function reconcileSelection(list) {
     const all = Array.isArray(list) ? list : campaigns;
     const known = new Set(all.map((c) => String(c.id)));
-    let ids = selectedIds().filter((id) => known.has(id));
     const prev = selectedIds();
-    const changed = ids.length !== prev.length || ids.some((id, i) => id !== prev[i]);
+    let ids = prev.filter((id) => known.has(id));
 
-    // Prefer name continuity: if user had a "Daily Drop" selected (or any selection wiped),
-    // attach current active Daily Drop campaigns automatically.
+    // Gün değişiminde Daily Drop id'si düştüyse: sadece kullanıcı daha önce Daily seçmişse yenisini bağla
     const hadDailyName = (() => {
       try {
         return prev.some((id) => {
           const c = all.find((x) => String(x.id) === id);
-          return c && /daily\s*drop/i.test(c.name || '');
+          // prev'de id vardı ama listede yok / isim daily idi — eski kampanya objesi campaigns'te kalmış olabilir
+          if (c && /daily\s*drop/i.test(c.name || '')) return true;
+          // Bilinen id değilse: session'da daily işaretlemesi yok; isim sürekliliği için
+          // sadece prev'te bilinen daily id'ler vardıysa (yukarı) devam
+          return false;
         });
       } catch (_) {
         return false;
       }
     })();
 
-    if (!ids.length || hadDailyName) {
-      const daily = all.filter(
-        (c) => isActiveCampaign(c) && /daily\s*drop/i.test(c.name || '')
-      );
-      for (const d of daily) {
-        const id = String(d.id);
-        if (!ids.includes(id)) ids.push(id);
+    // prev'te daily id vardı, prune sonrası kayboldu → güncel daily'leri ekle
+    if (hadDailyName) {
+      const stillHasDaily = ids.some((id) => {
+        const c = all.find((x) => String(x.id) === id);
+        return c && /daily\s*drop/i.test(c.name || '');
+      });
+      if (!stillHasDaily) {
+        const daily = all.filter(
+          (c) => isActiveCampaign(c) && /daily\s*drop/i.test(c.name || '')
+        );
+        for (const d of daily) {
+          const id = String(d.id);
+          if (!ids.includes(id)) ids.push(id);
+        }
       }
     }
 
-    // First-ever run / empty after prune: select active Daily Drops
-    if (!ids.length) {
-      const daily = all.filter(
-        (c) => isActiveCampaign(c) && /daily\s*drop/i.test(c.name || '')
-      );
-      ids = daily.map((c) => String(c.id));
-    }
-
-    if (changed || ids.join() !== prev.join()) {
+    // v1.3.160: !ids.length iken Daily otomatik SEÇİLMEZ — kullanıcı bilerek boş bırakmış olabilir
+    if (ids.join() !== prev.join()) {
       KC.saveSetting('drops_selected', ids);
     }
     return ids;
@@ -700,11 +858,11 @@
   }
 
   function campaignCategorySlug(c) {
-    const root = (c?.category?.slug || '').toString().toLowerCase().trim();
+    // v1.3.113: orijinal case korunur (Street-Fighter-6); karşılaştırma tarafı lower yapar
+    const root = (c?.category?.slug || '').toString().trim();
     if (root) return root;
-    // Kick 2026: many campaigns omit root category — try reward-level slug if present
     for (const r of c?.rewards || []) {
-      const s = (r.category_slug || r.category?.slug || '').toString().toLowerCase().trim();
+      const s = (r.category_slug || r.category?.slug || '').toString().trim();
       if (s) return s;
     }
     return null;
@@ -813,18 +971,27 @@
     }
     // 2) stream browse by slug
     if (categorySlug) {
-      urls.push(
-        'https://kick.com/stream/livestreams/en?limit=' +
-          lim +
-          '&sort=desc&subcategory=' +
-          encodeURIComponent(categorySlug)
-      );
-      urls.push(
-        'https://kick.com/stream/livestreams/en?limit=' +
-          lim +
-          '&sort=desc&category=' +
-          encodeURIComponent(categorySlug)
-      );
+      const slugVariants = [categorySlug];
+      // Kick bazen "Street-Fighter-6" bazen "street-fighter-6" ister
+      const lower = String(categorySlug).toLowerCase();
+      if (lower !== categorySlug) slugVariants.push(lower);
+      // Title-Case style
+      const titled = lower.replace(/(^|-)([a-z])/g, (_, a, b) => a + b.toUpperCase());
+      if (slugVariants.indexOf(titled) === -1) slugVariants.push(titled);
+      for (const sv of slugVariants) {
+        urls.push(
+          'https://kick.com/stream/livestreams/en?limit=' +
+            lim +
+            '&sort=desc&subcategory=' +
+            encodeURIComponent(sv)
+        );
+        urls.push(
+          'https://kick.com/stream/livestreams/en?limit=' +
+            lim +
+            '&sort=desc&category=' +
+            encodeURIComponent(sv)
+        );
+      }
       urls.push(
         'https://kick.com/stream/livestreams/tr?limit=' +
           lim +
@@ -860,7 +1027,7 @@
           },
           6000
         );
-        if (!res.ok) { netFailFlag = true; continue; }
+        if (!res.ok) { netFailFlag = true; liveDiag.push(diagUrl(url) + ' → HTTP ' + res.status); continue; }
         const j = await res.json();
         const data = j?.data;
         let list = [];
@@ -868,7 +1035,7 @@
         else if (Array.isArray(data)) list = data;
         else if (Array.isArray(j?.livestreams)) list = j.livestreams;
         else if (Array.isArray(j)) list = j;
-        if (!list.length) continue;
+        if (!list.length) { liveDiag.push(diagUrl(url) + ' → boş liste'); continue; }
         const mapped = list.map((x) => mapLiveItem(x, categoryId)).filter(Boolean);
         if (!mapped.length) continue;
 
@@ -896,6 +1063,7 @@
         return mapped;
       } catch (e) {
         netFailFlag = true;
+        liveDiag.push(diagUrl(url) + ' → ' + String((e && e.message) || e).slice(0, 40));
         KCwarn('[KC] drops lives fetch fail', url, e);
       }
     }
@@ -1044,6 +1212,7 @@
   }
 
   async function collectTargetLivesRaw() {
+    liveDiag = [];
     const out = [];
     const seen = new Set();
     const cats = targetCategories(); // only open (non-partner) campaigns
@@ -1149,7 +1318,54 @@
       } catch (_) {}
     }
 
-    // C) Last resort: selected open campaigns with no category — cannot target randomly
+    // C) Open campaigns with no category (category_id 0 / missing): any live stream counts on Kick
+    // Prefer higher viewers; used when selected campaigns have neither partner list nor category
+    const hasOpenNoCat = selectedCampaigns().some(
+      (c) => !isPartnerRestricted(c) && !campaignCategoryId(c) && !campaignCategorySlug(c)
+    );
+    if (hasOpenNoCat && out.length < 5) {
+      try {
+        const urlsAny = [
+          LIVES_EP + '?limit=30&sort=viewer_count_desc',
+          'https://kick.com/stream/livestreams/en?limit=30&sort=desc'
+        ];
+        for (const url of urlsAny) {
+          try {
+            const res = await fetchTimeout(
+              url,
+              {
+                credentials: 'include',
+                headers: { Accept: 'application/json', 'x-app-platform': 'web' },
+                cache: 'no-store'
+              },
+              6000
+            );
+            if (!res.ok) { liveDiag.push(diagUrl(url) + ' → HTTP ' + res.status); continue; }
+            const j = await res.json();
+            const data = j?.data;
+            let list = [];
+            if (Array.isArray(data?.livestreams)) list = data.livestreams;
+            else if (Array.isArray(data)) list = data;
+            else if (Array.isArray(j?.livestreams)) list = j.livestreams;
+            else if (Array.isArray(j)) list = j;
+            for (const x of list) {
+              const L = mapLiveItem(x, null);
+              if (!L || seen.has(L.slug)) continue;
+              seen.add(L.slug);
+              out.push({ ...L, anyCategory: true });
+            }
+            if (out.length) break;
+          } catch (e) {
+            netFailFlag = true;
+            liveDiag.push(diagUrl(url) + ' → ' + String((e && e.message) || e).slice(0, 40));
+          }
+        }
+      } catch (e) {
+        KCwarn('[KC] drops any-live collect', e);
+      }
+    }
+
+    // D) Last resort: selected open campaigns with category — retry web.kick once more
     // Partner-only already handled in A. If still empty and we have cats, retry web.kick once more
     if (!out.length && cats.length) {
       for (const cat of cats) {
@@ -1184,20 +1400,24 @@
       const now = Date.now();
       if (!collectTargetLives._lastEmptyLog || now - collectTargetLives._lastEmptyLog > 60000) {
         collectTargetLives._lastEmptyLog = now;
-        KCwarn('[KC] drops: collectTargetLives empty', {
-          cats,
-          catSlugs,
-          fixedCount: fixed.length,
-          selected: selectedCampaigns().map((c) => ({
-            id: c.id,
-            name: c.name,
-            status: c.status,
-            partner: isPartnerRestricted(c),
-            cat: campaignCategoryId(c),
-            catSlug: campaignCategorySlug(c),
-            channels: campaignChannelSlugs(c).length
-          }))
-        });
+        const selInfo = selectedCampaigns().map(
+          (c) =>
+            (c.name || c.id) +
+            ' [' +
+            (isPartnerRestricted(c) ? 'ortak-kanallar:' + campaignChannelSlugs(c).length : 'açık') +
+            ', kategori=' +
+            (campaignCategorySlug(c) || campaignCategoryId(c) || '?') +
+            ']'
+        );
+        const reason = fixed.length
+          ? 'Ortak (partner) kanallardan şu an uygun kategoride canlı yayın yok'
+          : liveDiag.some((d) => /HTTP|hata|fetch|abort/i.test(d))
+            ? 'Yayın listesi istekleri başarısız (ağ/WAF)'
+            : 'Kategoride canlı yayın bulunamadı';
+        KCwarn(
+          '[KC] drops: uygun yayın bulunamadı — ' + reason + ' · ' + selInfo.join('; ') +
+            (liveDiag.length ? ' · istekler: ' + liveDiag.slice(0, 5).join(' | ') : '')
+        );
       }
     } else {
       console.log(
@@ -1260,7 +1480,7 @@
       const now = Date.now();
       if (_qlogAt[msg] && (once || now - _qlogAt[msg] < 60000)) return;
       _qlogAt[msg] = now;
-      KC.elog && KC.elog(lvl, 'drops', msg + ' · fps_boost=' + !!KC.settings?.fps_boost + ' chat_gizli=' + !!KC.settings?.fps_hide_chat);
+      KC.elog && KC.elog(lvl, 'drops', msg);
     } catch (_) {}
   }
 
@@ -1296,14 +1516,21 @@
       }
       const j = await res.json();
       const data = j?.data ?? j;
-      if (!data || data === null || data.is_live === false) {
+      if (!data || data === null) {
+        offline = true;
+      } else if (data.is_live === false) {
         offline = true;
       } else {
+        // v1.3.113: is_live alanı çoğu kanalda yok; category/playback varsa canlı say
         if (data.category?.id != null) catId = Number(data.category.id);
         else if (data.categories?.[0]?.id != null) catId = Number(data.categories[0].id);
         catSlug = (data.category?.slug || data.categories?.[0]?.slug || '')
           .toString()
           .toLowerCase();
+        // Açıkça offline değilse ve kategori/playback varsa canlı kabul et
+        if (data.is_live !== true && !catId && !data.playback_url && !data.session_title && !data.viewers) {
+          offline = true;
+        }
       }
     } catch (e) {
       const fb = qualifyFallback(slug, sel, 'api-error');
@@ -1347,7 +1574,7 @@
           anyCatMiss = true;
           continue;
         }
-        if (needSlug && catSlug && catSlug !== needSlug && needCat == null) {
+        if (needSlug && catSlug && catSlug.toLowerCase() !== String(needSlug).toLowerCase() && needCat == null) {
           anyCatMiss = true;
           continue;
         }
@@ -1360,9 +1587,14 @@
         lastQualifyAt = Date.now(); lastQualifySlug = slug;
         return { ok: true, catId, reason: 'category-match', categoryChanged };
       }
-      if (needSlug && catSlug && catSlug === needSlug) {
+      if (needSlug && catSlug && catSlug.toLowerCase() === String(needSlug).toLowerCase()) {
         lastQualifyAt = Date.now(); lastQualifySlug = slug;
         return { ok: true, catId, reason: 'category-slug-match', categoryChanged };
+      }
+      // v1.3.112: category_id=0 / kategori yok → Kick her yayında sayıyor; herhangi canlı yayın uygun
+      if (needCat == null && !needSlug) {
+        lastQualifyAt = Date.now(); lastQualifySlug = slug;
+        return { ok: true, catId, reason: 'any-live-no-category', categoryChanged };
       }
       if (needCat != null || needSlug) anyCatMiss = true;
     }
@@ -1381,20 +1613,50 @@
     return { ok: false, catId, reason: 'no-match', categoryChanged };
   }
 
+  // v1.3.184: captureGesture anlık pause timestamp
+  let _lastCaptureGestureAt = 0;
+  try {
+    window.addEventListener('message', (e) => {
+      try {
+        if (e.source === window && e.data && e.data.source === 'kickcontrol-pause') {
+          if (/captureGesture/.test(String(e.data.stack || ''))) {
+            _lastCaptureGestureAt = Date.now();
+          }
+        }
+      } catch (_) {}
+    });
+  } catch (_) {}
+
   function isVideoHealthy() {
     const v = getVideo();
     if (!v) return false;
     const now = Date.now();
     const t = Number(v.currentTime) || 0;
+    // v1.3.184: EMPTY/DEAD player — anında sağlıksız (readyState=0 + networkState=0)
+    if ((v.readyState || 0) === 0 && (v.networkState || 0) === 0 && !v.paused) {
+      // networkState EMPTY ve readyState HAVE_NOTHING = player düşmüş
+      return false;
+    }
+    // v1.3.184: captureGesture anlık pause → 600ms grace (gerçek takılma değil)
+    if (v.paused && now - _lastCaptureGestureAt < 600) {
+      return true; // anlık pause — sağlıklı say, geçiş tetikleme
+    }
+    // v1.3.119: looksReallyEnded yoksa ended bayrağına körü körüne inanma
+    const reallyEnded = v.ended && v.paused && !(v.buffered && v.buffered.length);
     if (t > lastVideoTime + 0.15) {
       lastVideoTime = t;
       lastVideoProgressAt = now;
       return true;
     }
-    if (lastVideoProgressAt && now - lastVideoProgressAt < 12000) {
-      return !v.ended && (v.readyState >= 2 || !v.paused);
+    if (lastVideoProgressAt && now - lastVideoProgressAt < 20000) {
+      return !reallyEnded && (v.readyState >= 2 || !v.paused);
     }
-    if (!v.paused && !v.ended && v.readyState >= 2) {
+    // Oynuyor + veri var = sağlıklı (video gizle / 160p / fps boost etkisiz)
+    if (!v.paused && !reallyEnded && v.readyState >= 2) {
+      lastVideoProgressAt = now;
+      return true;
+    }
+    if (!v.paused && !reallyEnded && (Number(v.currentTime) || 0) > 1) {
       lastVideoProgressAt = now;
       return true;
     }
@@ -1453,9 +1715,11 @@
       }
       return false;
     }
-    // Prefer higher viewer, slight shuffle among top
+    // v1.3.113: en yüksek izleyiciyi tercih et (rastgele zıplama yok); sadece eşitlikte hafif çeşitlilik
     pool = pool.slice(0, 15);
-    const pick = pool[Math.floor(Math.random() * Math.min(5, pool.length))];
+    pool.sort((a, b) => (b.viewers || 0) - (a.viewers || 0));
+    const topN = pool.slice(0, Math.min(3, pool.length));
+    const pick = topN[Math.floor(Math.random() * topN.length)];
     if (!pick?.slug) return false;
     switchCooldownUntil = Date.now() + SWITCH_COOLDOWN_MS;
     consecutiveBad = 0;
@@ -1463,11 +1727,14 @@
     setStatus((t('drops_switching') || 'Geçiliyor') + ': ' + pick.slug);
     console.log('[KC] drops switch →', pick.slug, reason);
     KC.logSwitch(cur || '', pick.slug, reason);
-    try {
-      location.href = 'https://kick.com/' + encodeURIComponent(pick.slug);
-    } catch (_) {
-      location.assign('/' + encodeURIComponent(pick.slug));
-    }
+    try { KC.elogFlush && KC.elogFlush(); } catch (_) {}
+    setTimeout(() => {
+      try {
+        location.href = 'https://kick.com/' + encodeURIComponent(pick.slug);
+      } catch (_) {
+        location.assign('/' + encodeURIComponent(pick.slug));
+      }
+    }, 350);
     return true;
   }
 
@@ -1478,6 +1745,19 @@
   function shouldControl() {
     if (!KC.settings?.drops_enabled) return false;
     if (!selectedCampaigns().length) return false; // none left to farm (all claimed or none selected)
+    // v1.3.162: EMPTY / siyah ekran — drops "sahipliği" level-bot'u engellemesin
+    try {
+      const v = getVideo();
+      if (
+        v &&
+        (v.readyState || 0) <= 1 &&
+        !(v.buffered && v.buffered.length) &&
+        (Number(v.currentTime) || 0) < 0.5
+      ) {
+        const seen = v.dataset && v.dataset.kcSeenAt ? Date.now() - Number(v.dataset.kcSeenAt) : 0;
+        if (seen >= 30000) return false;
+      }
+    } catch (_) {}
     if (controlling) return true;
     return hasLiveTargets;
   }
@@ -1525,6 +1805,7 @@
     try {
       await tickInner();
     } finally {
+      try { syncActivityKeep(); } catch (_) {}
       tickBusy = false;
     }
   }
@@ -1533,6 +1814,7 @@
     if (!KC.settings?.drops_enabled) {
       controlling = false;
       hasLiveTargets = false;
+      syncActivityKeep();
       setStatus(t('drops_off') || 'Kapalı');
       return;
     }
@@ -1540,6 +1822,7 @@
     if (allSelectedDone() && selectedAllIncludingDone().length) {
       controlling = false;
       hasLiveTargets = false;
+      syncActivityKeep();
       setStatus(t('drops_all_done') || 'Seçili drop’lar alındı · izleme durdu');
       return;
     }
@@ -1547,6 +1830,7 @@
     if (!sel.length) {
       controlling = false;
       hasLiveTargets = false;
+      syncActivityKeep();
       setStatus(t('drops_pick') || 'Kampanya seçin');
       return;
     }
@@ -1560,6 +1844,7 @@
       consecutiveBad = 0;
       controlling = true;
       hasLiveTargets = true;
+      syncActivityKeep();
       const names = sel.map((c) => c.name).slice(0, 2).join(', ');
       setStatus(
         (t('drops_watching') || 'İzleniyor') +
@@ -1571,19 +1856,61 @@
 
     // Qualifies but video stuck → another drop stream
     if (ok && !isVideoHealthy()) {
+      const v = getVideo();
+      // v1.3.184: EMPTY+DEAD player (readyState=0, networkState=0) → 2 tick sonra anında geç
+      const isDead = v && (v.readyState || 0) === 0 && (v.networkState || 0) === 0;
       consecutiveBad++;
-      // Doğru yayındayız, sadece video takılı: "uygun yayın aranıyor" demeyelim, önce onarmayı dene
       controlling = true;
       hasLiveTargets = true;
+      syncActivityKeep();
+      // v1.3.189: Dead player kademeli kurtarma (tick × TICK_MS=3500 ms)
+      // tick2 → fixStream, tick3 → soft reload (kanalda kal, 10dk'da max 8), tick5 → kanal geçiş
+      if (isDead) {
+        if (consecutiveBad === 2) {
+          logQual('info', 'player DEAD tick2 → fixStream deneniyor @' + (currentSlug() || '-'));
+          try { KC.fixStreamNow && KC.fixStreamNow('Drops: dead player tick2'); } catch (_) {}
+        } else if (consecutiveBad === 3) {
+          // sessionStorage reload gate (stall-guard ile aynı key/limit)
+          const _rk = 'kc_stall_reloads', _rw = 10 * 60 * 1000, _rg = 45000, _rm = 8;
+          let _canReload = false;
+          try {
+            const _now = Date.now();
+            const _arr = JSON.parse(sessionStorage.getItem(_rk) || '[]').filter((x) => _now - x < _rw);
+            if (_arr.length < _rm && (!_arr.length || _now - _arr[_arr.length - 1] >= _rg)) {
+              _arr.push(_now); sessionStorage.setItem(_rk, JSON.stringify(_arr)); _canReload = true;
+            }
+          } catch (_) {}
+          if (_canReload) {
+            logQual('info', 'player DEAD tick3 → soft reload (kanalda kal) @' + (currentSlug() || '-'));
+            setTimeout(() => { try { location.reload(); } catch (_) {} }, 300);
+            consecutiveBad = 0;
+          } else {
+            logQual('info', 'player DEAD tick3 → reload limit doldu, bekleniyor @' + (currentSlug() || '-'));
+          }
+        } else if (consecutiveBad >= 5) { // v1.3.189: 5 tick (~17.5sn) sonra kanal geçiş
+          logQual('info', 'player DEAD tick5 → kanal geçişi @' + (currentSlug() || '-'));
+          const switched = await goNextDropStream('dead-player');
+          if (!switched) controlling = false;
+          return;
+        }
+        return;
+      }
       setStatus(
         'Yayın takıldı · onarılıyor ' + consecutiveBad + '/' + VIDEO_BAD_NEED +
           (currentSlug() ? ' · ' + currentSlug() : '')
       );
-      if (consecutiveBad === 3 || consecutiveBad === 6) {
+      if (consecutiveBad === 2 || consecutiveBad === 3) {
         logQual('info', 'video takıldı, düzeltme deneniyor (' + consecutiveBad + '/' + VIDEO_BAD_NEED + ') @' + (currentSlug() || '-'));
         try { KC.fixStreamNow && KC.fixStreamNow('Drops otomatik: video sağlıksız ' + consecutiveBad + '/' + VIDEO_BAD_NEED); } catch (_) {}
       }
       if (consecutiveBad >= VIDEO_BAD_NEED) {
+        // v1.3.178: yayın canlıysa video takılması yüzünden kanal değiştirme (yenile, kal)
+        try {
+          if (typeof KC.stayBecauseLive === 'function' && (await KC.stayBecauseLive('drops-video-bad'))) {
+            consecutiveBad = 0;
+            return;
+          }
+        } catch (_) {}
         const switched = await goNextDropStream('video-bad');
         if (!switched) controlling = false;
       }
@@ -1660,6 +1987,63 @@
           ? ' · ' + (t('drops_yield_level') || 'Level bot devam')
           : '')
     );
+    syncActivityKeep();
+  }
+
+  async function checkOffQualify() {
+    if (KC.settings?.drops_enabled || offQualBusy) return;
+    if (offQual && Date.now() - offQual.at < 25000) return;
+    offQualBusy = true;
+    try {
+      const slug = currentSlug();
+      if (!slug || !selectedCampaigns().length) {
+        offQual = null;
+        return;
+      }
+      const q = await currentStreamQualifies();
+      offQual = { ok: !!(q && q.ok), reason: (q && q.reason) || '', slug: slug, at: Date.now() };
+      try { renderDropsHud(); } catch (_) {}
+    } catch (_) {
+    } finally {
+      offQualBusy = false;
+    }
+  }
+
+  function progressStuckCheck() {
+    try {
+      if (!KC.settings?.drops_enabled || !controlling) { stuckSince = 0; return; }
+      const v = getVideo();
+      const playing = !!(v && !v.paused && !v.ended && v.readyState >= 3);
+      if (!playing) { stuckSince = 0; return; }
+      const now = Date.now();
+      if (!stuckSince) stuckSince = Math.max(now, lastAnyProgressAt);
+      const mins = (now - Math.max(stuckSince, lastAnyProgressAt)) / 60000;
+      if (mins < 8 || now - lastStuckLogAt < 12 * 60 * 1000) return;
+      lastStuckLogAt = now;
+      let gest = false;
+      try { gest = !!(KC._userGestured || (navigator.userActivation && navigator.userActivation.hasBeenActive)); } catch (_) {}
+      const info = [
+        'yayın=' + (currentSlug() || '?'),
+        'uygun=' + (lastQualReason || 'evet'),
+        'video: oynuyor · muted=' + !!v.muted + ' · ses=' + Math.round((Number(v.volume) || 0) * 100) + '%' +
+          ' · yükseklik=' + (v.videoHeight || 0) + 'p · t=' + (Math.round((v.currentTime || 0) * 10) / 10),
+        'sayfada tıklama=' + (gest ? 'var' : 'YOK'),
+        'sekme=' + (document.hasFocus() ? 'odakta' : 'odakta değil'),
+        'giriş=' + (sessionToken() ? 'var' : 'YOK'),
+        'son başarılı progress sorgusu=' + (lastPollOkAt ? Math.round((now - lastPollOkAt) / 1000) + ' sn önce' : 'HİÇ'),
+        'Kick birimleri=' + JSON.stringify(Object.keys(prevProgressSnap).reduce((o, k) => { o[k.slice(-4)] = prevProgressSnap[k]; return o; }, {})),
+        'activity=' + (KC.settings?.drop_activity !== false ? 'açık' : 'kapalı'),
+        'agresif=' + (KC.settings?.aggressive_presence ? 'açık' : 'kapalı'),
+        'son presence=' + (typeof window.__kcActivityLastFire === 'number' && window.__kcActivityLastFire
+          ? Math.round((now - window.__kcActivityLastFire) / 1000) + ' sn önce'
+          : '?')
+      ].join(' · ');
+      // v1.3.184: sekme arka planda olsa bile presence sinyali zorla at
+      try { syncActivityKeep(true); } catch (_) {}
+      if (typeof KC.elog === 'function') {
+        KC.elog('warn', 'drops', 'Yayın oynuyor ve uygun ama ' + Math.round(mins) + ' dk içinde drop ilerlemedi · ' + info);
+      }
+    } catch (_) {}
   }
 
   function startClaimLoop() {
@@ -1667,7 +2051,10 @@
     // İlerleme HUD + claim: farm kapalı olsa bile sürekli güncelle (arka plan dahil)
     claimTimer = setInterval(() => {
       pollAndClaim().catch(() => {});
+      checkOffQualify().catch(() => {});
+      progressStuckCheck();
     }, CLAIM_POLL_MS);
+    setTimeout(() => checkOffQualify().catch(() => {}), 3000);
     setTimeout(() => pollAndClaim().catch(() => {}), 1500);
     setTimeout(() => pollAndClaim().catch(() => {}), 5000);
   }
@@ -1678,6 +2065,7 @@
     consecutiveBad = 0;
     lastVideoTime = 0;
     lastVideoProgressAt = 0;
+    lastActivityOn = null;
     fetchCampaigns(true).then(() => {
       botTimer = setInterval(() => {
         tick().catch(() => {});
@@ -1703,6 +2091,7 @@
     }
     consecutiveBad = 0;
     controlling = false;
+    syncActivityKeep();
     setStatus(t('drops_off') || 'Kapalı');
   }
 
@@ -1876,7 +2265,19 @@
     } catch (_) {}
   }
 
-  function renderCampaignList() {
+  let _campListRaf = 0;
+  let _campListForce = false;
+  function renderCampaignList(force) {
+    if (force) _campListForce = true;
+    if (_campListRaf) return;
+    _campListRaf = requestAnimationFrame(() => {
+      _campListRaf = 0;
+      const forced = _campListForce;
+      _campListForce = false;
+      _renderCampaignListNow(forced);
+    });
+  }
+  function _renderCampaignListNow(force) {
     const campHost = document.getElementById('kc-camp-list');
     const menuHost = document.getElementById('kc-drops-list');
     if (!campHost && !menuHost) {
@@ -1885,14 +2286,12 @@
       } catch (_) {}
       return;
     }
-    // Ana menü: aktif + yakında (alınmayan). Kampanya paneli: aktif + yakında + alınmış
     if (menuHost) fillCampaignHost(menuHost, { includeDone: false, includeUpcoming: true });
     if (campHost) fillCampaignHost(campHost, { includeDone: true, includeUpcoming: true });
     try {
       renderDropsHud();
     } catch (_) {}
-    // v1.3.70: panel açıksa ve içerik değiştiyse ekrana sığmasını yeniden ölç
-    if (document.getElementById('kc-camp-picker')) {
+    if (force || document.getElementById('kc-camp-picker')) {
       try { fitPickerToViewport(); } catch (_) {}
     }
   }
@@ -1927,12 +2326,30 @@
       return (a.name || '').localeCompare(b.name || '');
     });
     if (!list.length) {
-      host.innerHTML =
+      const emptyHtml =
         '<div class="kc-drops-empty">' +
         (t('drops_empty') || 'Aktif kampanya yok') +
         '</div>';
+      if (host.__kcCampSig === 'empty' && host.innerHTML === emptyHtml) return;
+      host.__kcCampSig = 'empty';
+      host.innerHTML = emptyHtml;
       return;
     }
+    // v1.3.115: içerik imzası aynıysa DOM yazma (menü kaydırma/kasma yok)
+    try {
+      const sig = list
+        .map((c) => {
+          const id = String(c.id);
+          const prog = progressByCampaign[id];
+          const u = prog != null ? Number(prog.progress_units) || 0 : -1;
+          const sel = ids.has(id) ? 1 : 0;
+          const done = isCampaignFullyClaimed(c) ? 1 : 0;
+          return id + ':' + sel + ':' + done + ':' + u;
+        })
+        .join('|');
+      if (host.__kcCampSig === sig && host.childNodes.length) return;
+      host.__kcCampSig = sig;
+    } catch (_) {}
     host.innerHTML = list
       .map((c) => {
         const active = isActiveCampaign(c);
@@ -2060,6 +2477,8 @@
           (active ? '' : ' kc-drops-upcoming') +
           (selected ? ' kc-drops-selected' : '') +
           (done ? ' kc-drops-done-item' : '') +
+          '" data-camp-id="' +
+          String(c.id) +
           '">' +
           '<span class="kc-drops-check">' +
           '<input type="checkbox" data-drop-id="' +
@@ -2305,73 +2724,9 @@
     );
   }
 
-  function buildHudBodyHtml() {
-    const dropsOn = !!KC.settings?.drops_enabled;
-    const levelHtml = buildLevelHudHtml();
-
-    // Drops kapalı → sadece level odaklı panel
-    if (!dropsOn) {
-      let live =
-        '<div class="kc-prog-live">' +
-        (KC.settings?.level_bot
-          ? '<span class="kc-prog-dot on"></span> Level bot açık'
-          : '<span class="kc-prog-dot"></span> Level modu · drop farm kapalı') +
-        '</div>';
-      try {
-        const L = KC.getLevelHudSnapshot && KC.getLevelHudSnapshot();
-        const S = KC.getStreamStatusSnapshot && KC.getStreamStatusSnapshot();
-        const slug = (S && S.channel) || (L && L.slug) || '';
-        const health = (S && S.status) || (L && L.health) || '';
-        if (slug || health) {
-          live =
-            '<div class="kc-prog-live">' +
-            (health && /takıl|hata|yok/i.test(health)
-              ? '<span class="kc-prog-dot off"></span> '
-              : '<span class="kc-prog-dot on"></span> ') +
-            escapeHtml(health || 'İzleniyor') +
-            (slug ? ' · <b>' + escapeHtml(slug) + '</b>' : '') +
-            '</div>';
-        }
-      } catch (_) {}
-      if (levelHtml) return live + levelHtml;
-      return (
-        live +
-        '<div class="kc-prog-empty">' +
-        '<div class="kc-prog-empty-ico">▶</div>' +
-        '<div>Level bilgisi</div>' +
-        '<div class="kc-prog-empty-hint">Bir kanal sayfasındayken durum burada görünür</div>' +
-        '</div>'
-      );
-    }
-
-    const selIds = new Set(selectedIds());
-    let items = campaigns.filter(
-      (c) => isActiveCampaign(c) && selIds.has(String(c.id)) && !isCampaignFullyClaimed(c)
-    );
-    if (!items.length) {
-      items = campaigns
-        .filter((c) => isActiveCampaign(c) && !isCampaignFullyClaimed(c))
-        .slice(0, 3);
-    }
-    if (!items.length) {
-      return (
-        '<div class="kc-prog-live"><span class="kc-prog-dot"></span> Farm açık · kampanya seç</div>' +
-        (levelHtml || '') +
-        buildInlineCampaignListHtml()
-      );
-    }
-
-    const slug = currentSlug();
-    const controllingNow = !!controlling;
-    let headerMeta =
-      '<div class="kc-prog-live">' +
-      (controllingNow
-        ? '<span class="kc-prog-dot on"></span> İzleniyor' +
-          (slug ? ' · <b>' + escapeHtml(slug) + '</b>' : '')
-        : '<span class="kc-prog-dot"></span> Farm açık · uygun yayın aranıyor' + reasonHintHtml()) +
-      '</div>';
-
-    const cards = items
+  /** İlerleme kartları (farm açık/kapalı fark etmez) */
+  function buildProgressCardsHtml(items) {
+    return items
       .map((c) => {
         const merged = getMergedRewards(c);
         const rewards = merged.rewards;
@@ -2451,6 +2806,8 @@
         return (
           '<div class="kc-prog-card' +
           (done ? ' is-done' : '') +
+          '" data-camp-id="' +
+          escapeHtml(String(c.id)) +
           '">' +
           '<div class="kc-prog-card-head">' +
           (cardThumb
@@ -2500,6 +2857,111 @@
         );
       })
       .join('');
+  }
+
+  function buildHudBodyHtml() {
+    const dropsOn = !!KC.settings?.drops_enabled;
+    const levelHtml = buildLevelHudHtml();
+
+    // Drops kapalı → sadece level odaklı panel
+    if (!dropsOn) {
+      let live =
+        '<div class="kc-prog-live">' +
+        (KC.settings?.level_bot
+          ? '<span class="kc-prog-dot on"></span> Level bot açık'
+          : '<span class="kc-prog-dot"></span> Level modu · drop farm kapalı') +
+        '</div>';
+      try {
+        const L = KC.getLevelHudSnapshot && KC.getLevelHudSnapshot();
+        const S = KC.getStreamStatusSnapshot && KC.getStreamStatusSnapshot();
+        const slug = (S && S.channel) || (L && L.slug) || '';
+        const health = (S && S.status) || (L && L.health) || '';
+        if (slug || health) {
+          live =
+            '<div class="kc-prog-live">' +
+            (health && /takıl|hata|yok/i.test(health)
+              ? '<span class="kc-prog-dot off"></span> '
+              : '<span class="kc-prog-dot on"></span> ') +
+            escapeHtml(health || 'İzleniyor') +
+            (slug ? ' · <b>' + escapeHtml(slug) + '</b>' : '') +
+            '</div>';
+        }
+      } catch (_) {}
+      // v1.3.111: farm kapalıyken de drop ilerlemesi görünsün
+      let offCards = '';
+      try {
+        const selOff = new Set(selectedIds());
+        let offItems = campaigns.filter(
+          (c) => isActiveCampaign(c) && selOff.has(String(c.id)) && !isCampaignFullyClaimed(c)
+        );
+        if (!offItems.length) {
+          offItems = campaigns
+            .filter((c) => {
+              if (!isActiveCampaign(c) || isCampaignFullyClaimed(c)) return false;
+              const pr = progressByCampaign[String(c.id)];
+              return pr && Number(pr.progress_units) > 0;
+            })
+            .slice(0, 3);
+        }
+        // Hâlâ boşsa (seçim yok, ilerleme yok) yine de ilk aktif kampanyaları göster
+        if (!offItems.length) {
+          offItems = campaigns.filter((c) => isActiveCampaign(c) && !isCampaignFullyClaimed(c)).slice(0, 3);
+        }
+        if (offItems.length) {
+          offCards =
+            '<div class="kc-prog-live" style="opacity:.9"><span class="kc-prog-dot ' +
+            (offQual && offQual.ok ? 'on' : 'off') +
+            '"></span> ' +
+            (offQual && offQual.ok
+              ? 'Bu yayın drop sayıyor'
+              : offQual
+                ? 'Bu yayın seçili drop\'u SAYMIYOR' + reasonTextHtml(offQual.reason) + ' · ilerleme artmaz, farmı aç'
+                : 'Drop farm kapalı · ilerleme yalnızca uygun yayında artar') +
+            '</div>' +
+            '<div class="kc-prog-cards">' +
+            buildProgressCardsHtml(offItems) +
+            '</div>';
+        }
+      } catch (_) {}
+      if (levelHtml || offCards) return live + offCards + (levelHtml || '');
+      return (
+        live +
+        '<div class="kc-prog-empty">' +
+        '<div class="kc-prog-empty-ico">▶</div>' +
+        '<div>Level bilgisi</div>' +
+        '<div class="kc-prog-empty-hint">Bir kanal sayfasındayken durum burada görünür</div>' +
+        '</div>'
+      );
+    }
+
+    const selIds = new Set(selectedIds());
+    let items = campaigns.filter(
+      (c) => isActiveCampaign(c) && selIds.has(String(c.id)) && !isCampaignFullyClaimed(c)
+    );
+    if (!items.length) {
+      items = campaigns
+        .filter((c) => isActiveCampaign(c) && !isCampaignFullyClaimed(c))
+        .slice(0, 3);
+    }
+    if (!items.length) {
+      return (
+        '<div class="kc-prog-live"><span class="kc-prog-dot"></span> Farm açık · kampanya seç</div>' +
+        (levelHtml || '') +
+        buildInlineCampaignListHtml()
+      );
+    }
+
+    const slug = currentSlug();
+    const controllingNow = !!controlling;
+    let headerMeta =
+      '<div class="kc-prog-live">' +
+      (controllingNow
+        ? '<span class="kc-prog-dot on"></span> İzleniyor' +
+          (slug ? ' · <b>' + escapeHtml(slug) + '</b>' : '')
+        : '<span class="kc-prog-dot"></span> Farm açık · uygun yayın aranıyor' + reasonHintHtml()) +
+      '</div>';
+
+    const cards = buildProgressCardsHtml(items);
 
     return (
       headerMeta +
@@ -2509,6 +2971,15 @@
       levelHtml +
       buildInlineCampaignListHtml()
     );
+  }
+
+  function reasonTextHtml(r) {
+    if (!r || r === 'no-slug' || r === 'no-targets') return '';
+    const map = {
+      'api-error': 'ağ hatası', offline: 'kanal çevrimdışı', 'wrong-category': 'yanlış kategori',
+      'category-changed': 'kategori değişti', 'not-partner': 'kanal kampanya listesinde değil', 'no-match': 'kampanyaya uymuyor'
+    };
+    return ' (' + escapeHtml(map[r] || r) + ')';
   }
 
   /** "aranıyor" durumunda nedeni küçük gri yazıyla göster */
@@ -2523,6 +2994,120 @@
     return ' <span style="opacity:.6">(' + escapeHtml(txt) + ')</span>';
   }
 
+
+  function flashDropProgress() {
+    if (!dropFlashQueue.length) return;
+    const items = dropFlashQueue.splice(0, dropFlashQueue.length);
+    const roots = [
+      document.getElementById('kc-dhud-body'),
+      document.getElementById('kc-drops-list'),
+      document.getElementById('kc-camp-list'),
+      document.getElementById('kc-dash')
+    ].filter(Boolean);
+
+    for (const it of items) {
+      const cid = String(it.cid);
+      for (const root of roots) {
+        try {
+          const els = new Set();
+          root.querySelectorAll('[data-camp-id="' + cid + '"]').forEach((el) => els.add(el));
+          root.querySelectorAll('input[data-drop-id="' + cid + '"]').forEach((inp) => {
+            const lab = inp.closest('label, .kc-drops-item, .kc-prog-card');
+            if (lab) els.add(lab);
+          });
+          els.forEach((el) => {
+            el.classList.remove('kc-drop-flash');
+            void el.offsetWidth;
+            el.classList.add('kc-drop-flash');
+            setTimeout(() => {
+              try { el.classList.remove('kc-drop-flash'); } catch (_) {}
+            }, 2200);
+          });
+          root.querySelectorAll('[data-camp-id="' + cid + '"] .kc-prog-bar-fill, [data-camp-id="' + cid + '"] .kc-drops-prog-fill').forEach((el) => {
+            el.classList.remove('kc-drop-flash-bar');
+            void el.offsetWidth;
+            el.classList.add('kc-drop-flash-bar');
+            setTimeout(() => {
+              try { el.classList.remove('kc-drop-flash-bar'); } catch (_) {}
+            }, 2200);
+          });
+        } catch (_) {}
+      }
+      // yüzen +N dk etiketi + dashboard drop bölümü
+      try {
+        const hud = document.getElementById('kc-drops-hud') || document.getElementById('kc-dash');
+        if (hud) {
+          const tip = document.createElement('div');
+          tip.className = 'kc-drop-flash-tip';
+          tip.textContent = '+' + it.delta + ' dk · ' + String(it.name || 'Drop').slice(0, 28);
+          hud.appendChild(tip);
+          setTimeout(() => {
+            try { tip.classList.add('kc-drop-flash-tip-out'); } catch (_) {}
+          }, 50);
+          setTimeout(() => {
+            try { tip.remove(); } catch (_) {}
+          }, 2400);
+        }
+        const dash = document.getElementById('kc-dash');
+        if (dash) {
+          const sec = dash.querySelector('.kc-d-drops');
+          if (sec) {
+            sec.classList.remove('kc-drop-flash');
+            void sec.offsetWidth;
+            sec.classList.add('kc-drop-flash');
+            setTimeout(() => { try { sec.classList.remove('kc-drop-flash'); } catch (_) {} }, 2200);
+          }
+          dash.querySelectorAll('.kc-d-camp[data-camp-id="' + cid + '"], .kc-d-camp').forEach((el, i) => {
+            if (i > 2) return;
+            el.classList.remove('kc-drop-flash');
+            void el.offsetWidth;
+            el.classList.add('kc-drop-flash');
+            setTimeout(() => { try { el.classList.remove('kc-drop-flash'); } catch (_) {} }, 2200);
+          });
+          dash.querySelectorAll('.kc-d-minifill').forEach((el, i) => {
+            if (i > 5) return;
+            el.classList.remove('kc-drop-flash-bar');
+            void el.offsetWidth;
+            el.classList.add('kc-drop-flash-bar');
+            setTimeout(() => { try { el.classList.remove('kc-drop-flash-bar'); } catch (_) {} }, 2200);
+          });
+        }
+      } catch (_) {}
+    }
+  }
+
+  /** Test / manuel: drop ilerleme parlaması (gerçek API beklemeden) */
+  KC.flashDropProgress = function (opts) {
+    try {
+      const o = opts || {};
+      let cid = o.cid != null ? String(o.cid) : '';
+      let name = o.name || 'Drop';
+      const delta = o.delta > 0 ? o.delta : 1;
+      if (!cid) {
+        try {
+          const sel = selectedCampaigns();
+          if (sel && sel[0]) {
+            cid = String(sel[0].id);
+            name = sel[0].name || name;
+          }
+        } catch (_) {}
+      }
+      if (!cid) {
+        // seçili yoksa listeden ilk aktif
+        try {
+          const a = campaigns.find((c) => isActiveCampaign(c));
+          if (a) { cid = String(a.id); name = a.name || name; }
+        } catch (_) {}
+      }
+      if (!cid) cid = 'test';
+      dropFlashQueue.push({ cid: cid, delta: delta, name: name, at: Date.now() });
+      flashDropProgress();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
   function renderDropsHud() {
     if (KC.settings?.drops_hud === false) return;
     const body = document.getElementById('kc-dhud-body');
@@ -2535,49 +3120,44 @@
     if (st && st.textContent !== (statusText || '')) st.textContent = statusText || '';
     const html = buildHudBodyHtml();
     // İçerik değişmediyse DOM'a dokunma (takılma / görsel yeniden yükleme / scroll sıfırlanması yok)
-    if (body.__kcHtml === html && body.childNodes.length) return;
+    if (body.__kcHtml === html && body.childNodes.length) {
+      try { flashDropProgress(); } catch (_) {}
+      return;
+    }
     const scrollTop = body.scrollTop;
     body.__kcHtml = html;
     body.innerHTML = html;
     body.scrollTop = scrollTop;
-    // Inline kampanya seçimi
-    body.querySelectorAll('input[data-drop-id]').forEach((inp) => {
-      inp.addEventListener('change', () => {
+    // v1.3.115: event'ler bir kez delegasyonla — her render'da addEventListener yok
+    if (!body.__kcHudBound) {
+      body.__kcHudBound = true;
+      body.addEventListener('change', (e) => {
+        const inp = e.target && e.target.closest && e.target.closest('input[data-drop-id]');
+        if (!inp) return;
         toggleCampaign(inp.getAttribute('data-drop-id'), inp.checked);
         try { renderDropsHud(); } catch (_) {}
-        try { renderCampaignList(); } catch (_) {}
+        try { renderCampaignList(true); } catch (_) {}
       });
-    });
-    const refBtn = body.querySelector('[data-inline-refresh]');
-    if (refBtn) {
-      refBtn.addEventListener('click', (e) => {
+      body.addEventListener('click', (e) => {
+        const t = e.target && e.target.closest && e.target.closest('[data-inline-refresh],[data-inline-all],[data-inline-none]');
+        if (!t) return;
         e.preventDefault();
         e.stopPropagation();
-        pollAndClaim().catch(() => {});
-        doRefreshCampaigns();
-      });
-    }
-    const allBtn = body.querySelector('[data-inline-all]');
-    if (allBtn) {
-      allBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const ids = campaigns
-          .filter((c) => isActiveCampaign(c) && !isCampaignFullyClaimed(c))
-          .map((c) => String(c.id));
-        KC.saveSetting('drops_selected', ids);
-        try { renderDropsHud(); } catch (_) {}
-        try { renderCampaignList(); } catch (_) {}
-      });
-    }
-    const noneBtn = body.querySelector('[data-inline-none]');
-    if (noneBtn) {
-      noneBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        KC.saveSetting('drops_selected', []);
-        try { renderDropsHud(); } catch (_) {}
-        try { renderCampaignList(); } catch (_) {}
+        if (t.hasAttribute('data-inline-refresh')) {
+          pollAndClaim().catch(() => {});
+          doRefreshCampaigns();
+        } else if (t.hasAttribute('data-inline-all')) {
+          const ids = campaigns
+            .filter((c) => isActiveCampaign(c) && !isCampaignFullyClaimed(c))
+            .map((c) => String(c.id));
+          KC.saveSetting('drops_selected', ids);
+          try { renderDropsHud(); } catch (_) {}
+          try { renderCampaignList(true); } catch (_) {}
+        } else if (t.hasAttribute('data-inline-none')) {
+          KC.saveSetting('drops_selected', []);
+          try { renderDropsHud(); } catch (_) {}
+          try { renderCampaignList(true); } catch (_) {}
+        }
       });
     }
     try {
@@ -3235,7 +3815,7 @@
     };
     return {
       enabled: !!KC.settings?.drops_enabled, controlling: !!controlling, hasTargets: !!hasLiveTargets,
-      slug: currentSlug(), reason: lastQualReason, status: statusText, selectedCount: selIds.size, claimedThisSession: claimedIds.size,
+      slug: currentSlug(), reason: lastQualReason, status: statusText, selectedCount: selIds.size, claimedThisSession: claimedByUsCount,
       campaigns: campaigns.filter((c) => isActiveCampaign(c)).map(mk)
     };
   };
@@ -3322,6 +3902,28 @@
       if (claimTimer) clearInterval(claimTimer);
       claimTimer = null;
     }
+  });
+
+  
+  // v1.3.140: presence sinyalini periyodik yenile
+  // v1.3.183: presence yenileme 60s → 25s (sekme arka planda kayma önleme)
+  setInterval(() => { try { syncActivityKeep(true); } catch (_) {} }, 25000);
+
+  KC.on('setting:drop_activity', () => {
+    lastActivitySig = null;
+    syncActivityKeep();
+  });
+  KC.on('setting:aggressive_presence', () => {
+    lastActivitySig = null;
+    syncActivityKeep();
+    try {
+      if (KC.settings?.aggressive_presence) {
+        const save = KC.saveSetting || function () {};
+        if (KC.settings.no_mute !== true) save('no_mute', true);
+        if (KC.settings.bg_watch !== true) save('bg_watch', true);
+        if (KC.settings.drop_activity === false) save('drop_activity', true);
+      }
+    } catch (_) {}
   });
 
   KC.on('setting:drops_selected', () => {
@@ -3425,9 +4027,18 @@
   // Sekme gizli olsa bile interval çalışsın; görünür olunca anında yenile
   try {
     document.addEventListener('visibilitychange', () => {
+      // v1.3.183: sekme görünür olunca presence sinyalini anında güncelle
+      try { syncActivityKeep(true); } catch (_) {}
       pollAndClaim().catch(() => {});
       if (KC.settings?.drops_enabled) tick().catch(() => {});
     });
+  } catch (_) {}
+  // v1.3.183: pencere focus event — Kick'e odak sinyali ilet
+  try {
+    window.addEventListener('focus', () => {
+      try { syncActivityKeep(true); } catch (_) {}
+      try { KC._userGestured = true; } catch (_) {}
+    }, true);
   } catch (_) {}
 
 })();

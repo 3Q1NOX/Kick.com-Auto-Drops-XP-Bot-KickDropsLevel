@@ -15,24 +15,64 @@
   let lastLiveCheckSlug = '';
   let lastVideoTime = 0;
   let lastVideoProgressAt = 0;
+  let lastVideoFrames = -1;
+  let channelArrivedAt = Date.now();
+  let emptyReloadTried = false;
   let statusText = 'Kapalı';
-  const BAD_NEED = 3; // ~3 ticks before switch
-  const TICK_MS = 6000;
-  const STUCK_MS = 22000; // no progress this long → stuck
+  const BAD_NEED = 7; // v1.3.187: 5→7 ticks — 7×8sn=56sn sürekli sorun olmadan geçmiyor
+  const TICK_MS = 8000; // normal (patched: daha seyrek tick); aggressive presence ayrı MAIN world timer kullanır
+  const STUCK_MS = 55000; // patched: 35→55 sn — daha sabırlı takılma tespiti — IVS yavaş hydrate / false video-takili
+  let lastPathname = '';
+  try { lastPathname = location.pathname || ''; } catch (_) {}
+
+  function onLevelNav(reason) {
+    try {
+      channelArrivedAt = Date.now();
+      emptyReloadTried = false;
+      consecutiveBad = 0;
+      lastVideoTime = 0;
+      lastVideoProgressAt = 0;
+      lastVideoFrames = -1;
+      try { window.__kcNoVideoSince = 0; } catch (_) {}
+      // Eski video dataset temizliği yeni elemanda zaten sıfır
+      console.log('[KC] level-bot nav reset', reason || 'path');
+    } catch (_) {}
+  }
+
+  try {
+    setInterval(() => {
+      try {
+        const p = location.pathname || '';
+        if (p !== lastPathname) {
+          const prevPath = lastPathname;
+          lastPathname = p;
+          // v1.3.178: eklenti dışı (Kick raid/host yönlendirmesi veya tıklama) kanal değişimini günlüğe yaz
+          try {
+            if (typeof KC.elog === 'function') {
+              KC.elog('info', 'switch', 'SAYFA İÇİ GEÇİŞ (eklenti değil — Kick raid/host veya tıklama) ' +
+                (prevPath || '?') + ' → ' + p);
+              KC.elogFlush && KC.elogFlush();
+            }
+          } catch (_) {}
+          onLevelNav('spa-path');
+        }
+      } catch (_) {}
+    }, 1000);
+    window.addEventListener('popstate', () => onLevelNav('popstate'));
+  } catch (_) {}
 
   // ── Keep tab "active" so Kick still awards watch level XP ──
   (function keepAwake() {
+    // v1.3.143: sadece gerçek farm (drops/level) açıkken spoof — bg_watch tek başına siteyi donduruyordu
     function farmingActive() {
       return !!(
         KC.settings?.level_bot ||
-        KC.settings?.anti_stuck ||
-        KC.settings?.bg_watch ||
-        KC.settings?.drops_enabled
+        KC.settings?.drops_enabled ||
+        KC.settings?.aggressive_presence
       );
     }
 
-    // Strong visibility / focus overrides (Page Visibility + hasFocus)
-    // SADECE farm açıkken (level_bot / anti_stuck / bg_watch / drops) — kapalıyken dokunma
+    // Hafif visibility okuma spoof — event ENGELLEME YOK, hasFocus override YOK
     function forceVisible() {
       if (!farmingActive()) return;
       try {
@@ -55,59 +95,24 @@
           } catch (_) {}
         }
       } catch (_) {}
-      try {
-        if (typeof document.hasFocus === 'function') {
-          document.hasFocus = function () { return true; };
-        }
-      } catch (_) {}
-      try {
-        Object.defineProperty(document, 'webkitHidden', {
-          configurable: true,
-          get: () => false
-        });
-        Object.defineProperty(document, 'webkitVisibilityState', {
-          configurable: true,
-          get: () => 'visible'
-        });
-      } catch (_) {}
+      // hasFocus / blur / visibilitychange'e DOKUNMA — Kick UI odak ve tıklama için bunlara ihtiyaç duyuyor
     }
 
-    // Farm açıkken uygula (settings henüz yoksa settingsReady'de tekrar)
-    setTimeout(forceVisible, 500);
+    // Farm açıkken sadece property spoof (event engeli yok)
     setTimeout(forceVisible, 2000);
     setTimeout(forceVisible, 8000);
 
     try {
       document.addEventListener(
         'visibilitychange',
-        (e) => {
+        () => {
           if (!farmingActive()) return;
-          try {
-            e.stopImmediatePropagation();
-            e.stopPropagation();
-            e.preventDefault();
-          } catch (_) {}
           forceVisible();
         },
         true
       );
     } catch (_) {}
-
-    try {
-      window.addEventListener(
-        'blur',
-        (e) => {
-          if (!farmingActive()) return;
-          try {
-            e.stopImmediatePropagation();
-          } catch (_) {}
-          try {
-            window.dispatchEvent(new FocusEvent('focus'));
-          } catch (_) {}
-        },
-        true
-      );
-    } catch (_) {}
+    // blur dinleyicisi KALDIRILDI (stopImmediatePropagation siteyi donduruyordu)
 
     // Edge/Chrome: unmute without user gesture pauses the video
     let _userGestured = false;
@@ -149,9 +154,11 @@
     function nudgePlayer() {
       try {
         const v =
-          document.getElementById('video-player') ||
-          document.querySelector('video#video-player, video[src], video');
-        if (!v) return;
+          document.querySelector('video-player video') ||
+          document.querySelector('video.vjs-tech') ||
+          document.querySelector('main video') ||
+          document.querySelector('video[src], video');
+        if (!(v instanceof HTMLVideoElement)) return;
         safePlay(v);
       } catch (_) {}
     }
@@ -264,42 +271,7 @@
         fireMouse('mouseenter', _mx, _my, v);
       }
 
-      // Tiny harmless scroll pulse on window (reversible) — not on inputs
-      _scrollTick++;
-      if (_scrollTick % 4 === 0) {
-        try {
-          const dy = Math.random() < 0.5 ? 1 : -1;
-          window.scrollBy({ top: dy, left: 0, behavior: 'instant' });
-          // undo so page doesn't drift
-          setTimeout(() => {
-            try {
-              window.scrollBy({ top: -dy, left: 0, behavior: 'instant' });
-            } catch (_) {}
-          }, 50);
-        } catch (_) {}
-      }
-
-      // Focus only when idle and not typing
-      try {
-        if (!userIsActive()) {
-          const ae = document.activeElement;
-          const tag = ae && ae.tagName ? ae.tagName.toLowerCase() : '';
-          if (tag !== 'input' && tag !== 'textarea' && !(ae && ae.isContentEditable)) {
-            try {
-              document.body && document.body.focus && document.body.focus({ preventScroll: true });
-            } catch (_) {}
-          }
-        }
-      } catch (_) {}
-
-      // Harmless key pulse (Shift) — does not type or send chat
-      if (Math.random() < 0.2) {
-        try {
-          const kopts = { bubbles: true, cancelable: true, key: 'Shift', code: 'ShiftLeft', keyCode: 16 };
-          document.dispatchEvent(new KeyboardEvent('keydown', kopts));
-          document.dispatchEvent(new KeyboardEvent('keyup', kopts));
-        } catch (_) {}
-      }
+      // v1.3.153: scroll/focus/Shift pulse kaldırıldı (odak çalma + layout yükü; page-hook zaten presence üretiyor)
 
       nudgePlayer();
     }
@@ -365,41 +337,94 @@
   }
 
   function getVideo() {
-    return (
-      document.getElementById('video-player') ||
-      document.querySelector('video#video-player, video[src], video')
-    );
+    // v1.3.178: sayfada birden fazla <video> olabilir (reklam/önizleme/gizli IVS kopyası).
+    // Eskiden İLK eşleşen alınıyordu → oynayan yayın yerine boş/duran video izleniyor,
+    // yayın akarken "video-takili" sanılıp kanal değiştiriliyordu. Artık en iyi aday seçiliyor.
+    try {
+      const seen = new Set();
+      const list = [];
+      document.querySelectorAll('video-player video, video.vjs-tech, main video, video').forEach((v) => {
+        if (!(v instanceof HTMLVideoElement) || seen.has(v)) return;
+        seen.add(v);
+        list.push(v);
+      });
+      if (!list.length) return null;
+      if (list.length === 1) return list[0];
+      const sc = (v) => {
+        let w = 0, h = 0;
+        try { const r = v.getBoundingClientRect(); w = r.width || 0; h = r.height || 0; } catch (_) {}
+        let s = Math.min(w * h, 4e6);
+        if (w >= 80 || h >= 80) s += 2e7;
+        if (!v.ended) s += 1e7;
+        if (!v.paused) s += 5e6;
+        s += (v.readyState || 0) * 1e6;
+        if ((v.videoWidth || 0) > 0) s += 2e6;
+        if ((Number(v.currentTime) || 0) > 0.5) s += 1e5;
+        return s;
+      };
+      list.sort((x, y) => sc(y) - sc(x));
+      return list[0];
+    } catch (_) {
+      return null;
+    }
   }
 
-  /** Media is actually advancing */
+  /** Media is actually advancing — canlı IVS'te currentTime yavaş artabilir / edge'de reset olabilir */
+  function hasBuffer(v) {
+    try {
+      const b = v.buffered;
+      if (b && b.length) {
+        const end = b.end(b.length - 1);
+        const t = Number(v.currentTime) || 0;
+        if (end > t + 0.15) return true;
+        if (end > 0.3) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function isVideoHealthy() {
     const v = getVideo();
     if (!v) return false;
     const now = Date.now();
     const t = Number(v.currentTime) || 0;
-    if (t > lastVideoTime + 0.1) {
+    const rs = v.readyState || 0;
+    let frames = -1;
+    try {
+      const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
+      if (q) frames = q.totalVideoFrames | 0;
+    } catch (_) {}
+    const framesAdvanced = frames >= 0 && lastVideoFrames >= 0 && frames > lastVideoFrames;
+    if (frames >= 0) lastVideoFrames = frames;
+
+    // v1.3.170: küçük currentTime artışı da say (0.12) — IVS live edge 0.004'ten yavaş ilerler
+    const timeAdvanced = t > lastVideoTime + 0.12 || (lastVideoTime > 0 && Math.abs(t - lastVideoTime) > 0.12);
+    if (timeAdvanced || framesAdvanced) {
       lastVideoTime = t;
       lastVideoProgressAt = now;
       return true;
     }
-    // Grace: recent progress OR playing with buffer
-    if (lastVideoProgressAt && now - lastVideoProgressAt < 15000) {
-      return !v.ended && (v.readyState >= 2 || !v.paused);
+    // Oynuyor + tampon veya enough data → sağlıklı (currentTime takılsa bile)
+    if (!v.paused && !v.ended && (rs >= 3 || (rs >= 2 && hasBuffer(v)))) {
+      lastVideoProgressAt = now;
+      lastVideoTime = t;
+      return true;
     }
-    if (!v.paused && !v.ended && v.readyState >= 2) {
+    // Grace: son ilerlemeden 25 sn
+    if (lastVideoProgressAt && now - lastVideoProgressAt < 25000) {
+      return !v.ended && (rs >= 2 || !v.paused || hasBuffer(v));
+    }
+    // İlk açılış: oynuyor + readyState≥2 → 40 sn izin (IVS hydrate yavaş olabiliyor)
+    if (!lastVideoProgressAt && !v.paused && !v.ended && rs >= 2) {
+      if (!v.dataset.kcHealthGrace) v.dataset.kcHealthGrace = String(now);
+      if (now - Number(v.dataset.kcHealthGrace) < 40000) return true;
+      return false;
+    }
+    // Tampon var, paused değil → yükleniyor say
+    if (!v.paused && !v.ended && hasBuffer(v)) {
       lastVideoProgressAt = now;
       return true;
     }
-    // Live edge often freezes currentTime briefly while buffered advances
-    try {
-      if (!v.paused && !v.ended && v.buffered && v.buffered.length) {
-        const end = v.buffered.end(v.buffered.length - 1);
-        if (end - t > 0.5) {
-          lastVideoProgressAt = now;
-          return true;
-        }
-      }
-    } catch (_) {}
     return false;
   }
 
@@ -408,15 +433,23 @@
     if (!v) return true;
     if (v.ended) return true;
     const now = Date.now();
+    const rs = v.readyState || 0;
+    // v1.3.170: yeni video 30 sn takılı sayma
+    const seenAt = v.dataset?.kcSeenAt ? Number(v.dataset.kcSeenAt) : now;
+    if (now - seenAt < 30000) return false;
+    // Oynuyor + tampon/data varsa ASLA takılı sayma
+    if (!v.paused && !v.ended && (rs >= 3 || (rs >= 2 && hasBuffer(v)))) return false;
+    if (!v.paused && hasBuffer(v)) return false;
     // Never seen progress
     if (!lastVideoProgressAt) {
-      // give first load some time
-      return now - (v.dataset?.kcSeenAt ? Number(v.dataset.kcSeenAt) : now) > STUCK_MS;
+      return now - seenAt > Math.max(STUCK_MS, 45000);
     }
     return now - lastVideoProgressAt > STUCK_MS;
   }
 
   function pageSaysOffline() {
+    // v1.3.177: video gerçekten oynuyorsa sayfa çevrimdışı olamaz (sohbet/başlık metni yanıltıyordu)
+    if (videoPlayingNow()) return false;
     try {
       // Normalize Turkish I/İ variants for matching
       const norm = (s) =>
@@ -430,23 +463,44 @@
       const offlineRe = /\b(offline|cevrim\s*disi|host\s*is\s*offline|channel\s*is\s*offline)\b/i;
 
       // Banner / badge text (Kick shows "ÇEVRİM DIŞI")
-      const tight = document.querySelectorAll(
+      // v1.3.129: sol menüdeki "Takip Edilen Kanallar" listesinde başka kanallar için "Çevrimdışı" yazar —
+      // bunlar bu yayını offline saymamalı: sadece ana içerikte (main) ara, yan menü/nav/aside hariç.
+      const SIDE = 'aside, nav, [class*="sidebar" i], [id*="sidebar" i], [data-testid*="sidebar" i], [class*="following" i], [class*="recommended" i], #channel-chatroom, #chatroom, [id*="chat" i], [class*="chat" i], [data-testid*="chat" i]';
+      const root = document.querySelector('main') || document.body;
+      const tight = root.querySelectorAll(
         '[class*="offline" i], [data-testid*="offline" i], [class*="Offline" i], [class*="badge" i], span, div, p, h1, h2, h3'
       );
       let checked = 0;
       for (const el of tight) {
         if (checked++ > 80) break;
+        try { if (el.closest(SIDE)) continue; } catch (_) {}
         const raw = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (!raw || raw.length > 120) continue;
         if (offlineRe.test(norm(raw))) return true;
       }
-      // Visible main area sample
-      const bodySlice = norm((document.body?.innerText || '').slice(0, 4000));
+      // Visible main area sample (yan menü hariç)
+      let mainText = '';
+      try {
+        const clone = root.cloneNode(true);
+        clone.querySelectorAll(SIDE).forEach((n) => n.remove());
+        mainText = clone.innerText || clone.textContent || '';
+      } catch (_) { mainText = root.innerText || ''; }
+      const bodySlice = norm(String(mainText).slice(0, 6000));
       if (offlineRe.test(bodySlice)) return true;
+      // v1.3.173: Kick offline sayfasında "Son canlı yayın: X gün önce" / "Last live:" metni bulunur
+      if (/son\s+canl[iı]\s+yay[iı]n|last\s+live\s*:/i.test(bodySlice)) return true;
+      // v1.3.173: video-player alanında "offline" class'lı bir öğe varsa (Kick offline overlay)
+      try {
+        const playerRoot = document.querySelector('#video-holder, video-player, [class*="player" i]');
+        if (playerRoot) {
+          const offEl = playerRoot.querySelector('[class*="offline" i], [data-testid*="offline" i]');
+          if (offEl) return true;
+        }
+      } catch (_) {}
       // No live video player + offline-looking empty state
       const v = getVideo();
       if (!v || v.ended || (v.readyState < 2 && v.paused)) {
-        if (/cevrim\s*disi|offline/.test(bodySlice)) return true;
+        if (/cevrim\s*disi|offline|son\s+canl[iı]/.test(bodySlice)) return true;
       }
     } catch (_) {}
     return false;
@@ -460,20 +514,61 @@
     const slug = currentSlug();
     if (!slug) return { ok: false, reason: 'kanal-degil', slug: '' };
 
+    // v1.3.171: arka planda bad-tick biriktirme — Chrome timer throttle false stuck üretir
+    try {
+      if (document.hidden) {
+        return { ok: true, reason: 'bg-pause', slug };
+      }
+    } catch (_) {}
+
     const v = getVideo();
     if (v && !v.dataset.kcSeenAt) v.dataset.kcSeenAt = String(Date.now());
+    // Video elemanı değiştiyse seen sıfırla
+    try {
+      if (v && window.__kcLastVideoEl && window.__kcLastVideoEl !== v) {
+        v.dataset.kcSeenAt = String(Date.now());
+        lastVideoTime = 0;
+        lastVideoProgressAt = 0;
+        lastVideoFrames = -1;
+      }
+      window.__kcLastVideoEl = v;
+    } catch (_) {}
 
     if (pageSaysOffline()) return { ok: false, reason: 'offline-ui', slug };
 
     if (isVideoHealthy()) return { ok: true, reason: 'video-ok', slug };
 
-    if (!v) return { ok: false, reason: 'video-yok', slug };
+    // Player yok — yükleme grace 20 sn
+    if (!v) {
+      try {
+        if (!window.__kcNoVideoSince) window.__kcNoVideoSince = Date.now();
+        if (Date.now() - window.__kcNoVideoSince < 20000) {
+          return { ok: true, reason: 'player-yukleniyor', slug };
+        }
+      } catch (_) {}
+      return { ok: false, reason: 'video-yok', slug };
+    }
+    try { window.__kcNoVideoSince = 0; } catch (_) {}
+
+    const rs = v.readyState || 0;
+    const seenMs = Date.now() - Number(v.dataset.kcSeenAt || Date.now());
+
+    // v1.3.171: oynuyor veya tampon var → yükleniyor/ok (stuck değil)
+    if (!v.ended && (!v.paused || hasBuffer(v))) {
+      if (rs >= 2 || hasBuffer(v) || seenMs < 45000) {
+        return { ok: true, reason: rs >= 2 || hasBuffer(v) ? 'video-ok' : 'player-yukleniyor', slug };
+      }
+    }
+
+    // Yeni video / düşük readyState — 45 sn grace
+    if (seenMs < 45000 && rs < 2) {
+      return { ok: true, reason: 'player-yukleniyor', slug };
+    }
 
     if (isVideoStuck()) return { ok: false, reason: 'video-takili', slug };
 
-    if (v.paused || v.readyState < 2) return { ok: false, reason: 'video-durdu', slug };
+    if (v.paused || rs < 2) return { ok: false, reason: 'video-durdu', slug };
 
-    // brief buffer grace
     return { ok: true, reason: 'buffer', slug };
   }
 
@@ -491,7 +586,7 @@
 
   async function fetchLives() {
     // Cache: array of { slug, viewers }
-    if (Date.now() - liveCacheAt < 25000 && liveCache.length >= 3) return liveCache;
+    if (Date.now() - liveCacheAt < 60000 && liveCache.length >= 3) return liveCache; // patched: live cache 25→60sn
     // Backoff: son denemeler tamamen başarısızsa bir süre ağa gitme, eski listeyi kullan
     if (Date.now() < liveBlockedUntil && liveCache.length) return liveCache;
     const bySlug = new Map(); // slug -> max viewers
@@ -513,15 +608,16 @@
     }
 
     const urls = [
-      // sort=viewers → 422 (Kick 2026); sort=desc or no sort works
+      // v1.3.175: web.kick önce (daha stabil), sonra stream endpointleri
+      'https://web.kick.com/api/v1/livestreams?limit=40&sort=viewer_count_desc',
+      'https://web.kick.com/api/v1/livestreams?limit=30',
       'https://kick.com/stream/livestreams/en?limit=40&sort=desc',
       'https://kick.com/stream/livestreams/tr?limit=30&sort=desc',
-      'https://kick.com/stream/livestreams/en-US?limit=40&sort=desc',
       'https://kick.com/stream/livestreams/en?limit=40',
       'https://kick.com/stream/livestreams/tr?limit=30',
       'https://kick.com/stream/livestreams/en?page=2&limit=25&sort=desc',
       'https://kick.com/stream/livestreams/es?limit=20&sort=desc',
-      'https://web.kick.com/api/v1/livestreams?limit=30&sort=viewer_count_desc'
+      'https://kick.com/api/v1/livestreams?limit=30'
     ];
 
     let anyOk = false;
@@ -560,7 +656,12 @@
           url,
           {
             credentials: 'include',
-            headers: { Accept: 'application/json', 'x-app-platform': 'web' },
+            headers: {
+              Accept: 'application/json',
+              'x-app-platform': 'web',
+              'X-Client-Token':
+                'e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823'
+            },
             cache: 'no-store'
           },
           6000
@@ -635,24 +736,115 @@
     return liveCache;
   }
 
-  /** Optional: confirm channel is still live before navigating */
+  /** Optional: confirm channel is still live before navigating
+   * v1.3.177: uç noktaya özel ayrıştırma.
+   *  - /api/v2/channels/{slug}/livestream → canlı: {data:{id,...}} · çevrimdışı: {data:null}
+   *  - /api/v2/channels/{slug}            → {id, livestream: null | {is_live:true,...}}
+   * Eski sürüm kanal nesnesinin kendi "id" alanını yayın sanıyordu (çevrimdışı = true),
+   * "data:null" durumunu da belirsiz sayıyordu.
+   */
   async function isSlugLive(slug) {
-    try {
-      const res = await fetchTimeout(
-        'https://kick.com/api/v2/channels/' + encodeURIComponent(slug) + '/livestream',
-        { credentials: 'include', headers: { Accept: 'application/json' }, cache: 'no-store' },
-        4000
-      );
-      if (!res.ok) return null;
-      const j = await res.json();
-      const data = j?.data ?? j;
-      if (!data) return false;
-      if (data.is_live === false) return false;
-      // presence of id / session means live
-      return !!(data.id || data.session_title || data.playback_url);
-    } catch (_) {
-      return null;
+    if (!slug) return null;
+    const headers = {
+      Accept: 'application/json',
+      'x-app-platform': 'web',
+      'X-Client-Token':
+        'e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823'
+    };
+    const getJson = async (url) => {
+      try {
+        const res = await fetchTimeout(
+          url,
+          { credentials: 'include', headers, cache: 'no-store' },
+          4000
+        );
+        if (!res.ok) return undefined; // 403/429/5xx → bilinmiyor
+        return await res.json();
+      } catch (_) {
+        return undefined;
+      }
+    };
+    const s = encodeURIComponent(slug);
+
+    // 1) Kanal nesnesi — en güvenilir kaynak (livestream alanı açıkça null/obje)
+    const ch = await getJson('https://kick.com/api/v2/channels/' + s);
+    if (ch && typeof ch === 'object' && (ch.id || ch.slug || 'livestream' in ch)) {
+      const ls = ch.livestream;
+      if (ls && typeof ls === 'object') return ls.is_live !== false;
+      if (ls === null) return false;
     }
+
+    // 2) Livestream uç noktası
+    const lj = await getJson('https://kick.com/api/v2/channels/' + s + '/livestream');
+    if (lj && typeof lj === 'object' && 'data' in lj) {
+      const d = lj.data;
+      if (d && typeof d === 'object') {
+        if (d.is_live === false) return false;
+        if (d.id || d.session_title || d.playback_url || d.viewers != null || d.viewer_count != null) return true;
+      }
+      // data:null tek başına kesin değil (ara sıra hatalı boş döner) → bilinmiyor
+    }
+    return null;
+  }
+
+  /** v1.3.177: video gerçekten oynuyor mu? (yan etkisiz) */
+  function videoPlayingNow() {
+    try {
+      const v = getVideo();
+      if (!v || v.ended || v.paused) return false;
+      if ((v.readyState || 0) < 3) return false;
+      // tampon da varsa kesin oynuyor
+      return hasBuffer(v) || (Number(v.currentTime) || 0) > 0.5;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * v1.3.177: CANLI YAYIN KORUMASI
+   * Otomatik geçiş nedenlerinde (manuel / ana sayfa hariç) mevcut kanal canlıysa geçme.
+   *  - video oynuyorsa → kal
+   *  - API canlı diyorsa → kal; oynatıcı ölüyse en fazla 3 kez yenile (3 dk arayla), sonra izin ver
+   * true = kal (geçiş iptal)
+   */
+  const LIVE_GUARD_BYPASS = /^(manual|manual-next|manual-drop-fallback|home-start|not-channel|boot-home)$/i;
+  async function stayBecauseLive(reason) {
+    if (LIVE_GUARD_BYPASS.test(String(reason || ''))) return false;
+    const cur = currentSlug();
+    if (!cur) return false;
+    if (videoPlayingNow()) {
+      console.log('[KC] live-guard: video oynuyor, geçiş iptal', cur, reason);
+      setStatus('İzleniyor: ' + cur + ' · canlı (geçiş iptal)');
+      consecutiveBad = 0;
+      return true;
+    }
+    const live = await isSlugLive(cur);
+    lastLiveCheckSlug = cur;
+    lastLiveCheckAt = Date.now();
+    lastLiveCheckResult = live;
+    if (live !== true) return false;
+    // API canlı ama oynatıcı sorunlu → kanalda kal, sınırlı yenileme
+    let n = 0, at = 0;
+    try {
+      const raw = JSON.parse(sessionStorage.getItem('kc_live_guard') || '{}');
+      if (raw.slug === cur) { n = raw.n | 0; at = Number(raw.at) || 0; }
+    } catch (_) {}
+    if (n >= 3) {
+      console.log('[KC] live-guard: canlı ama oynatıcı 3 yenilemede düzelmedi → geçişe izin', cur, reason);
+      try { sessionStorage.removeItem('kc_live_guard'); } catch (_) {}
+      return false;
+    }
+    consecutiveBad = 0;
+    if (Date.now() - at > 180000) {
+      try { sessionStorage.setItem('kc_live_guard', JSON.stringify({ slug: cur, n: n + 1, at: Date.now() })); } catch (_) {}
+      console.log('[KC] live-guard: kanal canlı, oynatıcı sorunlu → yenileniyor (' + (n + 1) + '/3)', cur, reason);
+      setStatus('İzleniyor: ' + cur + ' · canlı, oynatıcı yenileniyor');
+      try { sessionStorage.setItem('kc_empty_reload', '1'); } catch (_) {}
+      setTimeout(() => { try { location.reload(); } catch (_) {} }, 400);
+    } else {
+      setStatus('İzleniyor: ' + cur + ' · canlı (geçiş iptal)');
+    }
+    return true;
   }
 
   /** Confirm current channel live status via API (cached ~12s). */
@@ -660,7 +852,7 @@
     const slug = currentSlug();
     if (!slug) return false;
     const now = Date.now();
-    if (slug === lastLiveCheckSlug && now - lastLiveCheckAt < 12000) {
+    if (slug === lastLiveCheckSlug && now - lastLiveCheckAt < 30000) { // patched: live check cache 12→30sn
       return lastLiveCheckResult;
     }
     lastLiveCheckSlug = slug;
@@ -686,6 +878,8 @@
       setStatus('Bekleniyor…');
       return;
     }
+    // v1.3.177: canlı yayın koruması — yayın sürüyorsa otomatik geçiş yok
+    if (await stayBecauseLive(reason)) return;
     const cur = currentSlug();
     setStatus('Canlı aranıyor…');
     const lives = await fetchLives(); // [{slug, viewers}, ...] sorted desc
@@ -704,7 +898,7 @@
     if (!filtered.length) {
       setStatus('Canlı kanal yok');
       KCwarn('[KC] Level bot: no live channels', reason);
-      switchCooldownUntil = Date.now() + 10000;
+      switchCooldownUntil = Date.now() + 20000; // patched: boş liste cooldown 10→20sn
       return;
     }
 
@@ -745,10 +939,13 @@
       break;
     }
 
-    switchCooldownUntil = Date.now() + (urgent ? 8000 : 16000);
+    switchCooldownUntil = Date.now() + (urgent ? 20000 : 45000); // patched: geçiş sonrası bekleme uzatıldı
     consecutiveBad = 0;
     lastVideoTime = 0;
     lastVideoProgressAt = 0;
+    lastVideoFrames = -1;
+    channelArrivedAt = Date.now();
+    emptyReloadTried = false;
     const vLabel = pickObj && pickObj.viewers != null ? ' · ' + pickObj.viewers + ' izl.' : '';
     setStatus('Geçiliyor: ' + pick + vLabel);
     KC.logSwitch(currentSlug() || '', pick, reason || 'level-bot');
@@ -759,7 +956,9 @@
       min_viewers: minV,
       reason
     });
-    location.href = 'https://kick.com/' + encodeURIComponent(pick);
+    // v1.3.178: geçiş kaydı depolamaya yazılsın diye kısa gecikme
+    try { KC.elogFlush && KC.elogFlush(); } catch (_) {}
+    setTimeout(() => { location.href = 'https://kick.com/' + encodeURIComponent(pick); }, 350);
   }
 
   function tickAntiStuck() {
@@ -798,6 +997,14 @@
   }
 
   async function tickBotInner() {
+    // v1.3.171: arka planda kanal değiştirme / bad-tick yok
+    try {
+      if (document.hidden) {
+        setStatus('İzleniyor: ' + (currentSlug() || '?') + ' · arka plan');
+        return;
+      }
+    } catch (_) {}
+
     // ONLY Level Bot switches channels. Level Koruması (anti_stuck) never navigates.
     if (!KC.settings?.level_bot) {
       if (KC.settings?.anti_stuck) {
@@ -808,7 +1015,18 @@
       return;
     }
 
-    // Drop izle öncelikli: drop hedefi varken veya drop yayını izlenirken kanal değiştirme
+    // v1.3.175: https://kick.com/ (ana sayfa / browse / kategori) → hemen canlı yayına git
+    // Eskiden reason=kanal-degil ile consecutiveBad birikip MIN_DWELL'de takılıyordu.
+    const here = currentSlug();
+    if (!here) {
+      setStatus('Ana sayfa · canlı aranıyor…');
+      switchCooldownUntil = 0;
+      consecutiveBad = 0;
+      goNextLive('home-start');
+      return;
+    }
+
+    // Drop izle öncelikli — EMPTY siyah ekranda dropsShouldControl false döner (v1.3.162)
     try {
       if (KC.settings?.drops_enabled && typeof KC.dropsShouldControl === 'function' && KC.dropsShouldControl()) {
         consecutiveBad = 0;
@@ -819,12 +1037,22 @@
 
     const state = getWatchState();
 
+    // kanal-degil yedek (path değiştiyse)
+    if (state.reason === 'kanal-degil') {
+      setStatus('Kanal dışı · canlı aranıyor…');
+      switchCooldownUntil = 0;
+      consecutiveBad = 0;
+      goNextLive('not-channel');
+      return;
+    }
+
     // Offline UI → hemen API doğrula ve geç
     if (state.reason === 'offline-ui' || pageSaysOffline()) {
       setStatus('Çevrimdışı · geçiliyor…');
       const live = await checkCurrentLive();
-      if (live === false || live === null) {
-        // null: API belirsiz ama UI offline — yine de geç
+      // v1.3.176: live===false durumunda da video sağlıklıysa geçme — UI false positive + API false positive örtüşebilir
+      if ((live === false || live === null) && !isVideoHealthy()) {
+        // null: API belirsiz + video da sağlıksız ise geç (v1.3.129: video akıyorsa UI yazısına güvenme)
         consecutiveBad = BAD_NEED;
         console.log('[KC] offline detected, switching', state.slug, live);
         try {
@@ -845,13 +1073,34 @@
     // Periyodik API canlı kontrolü (video "ok" görünse bile kanal bitmiş olabilir)
     if (state.ok) {
       const now = Date.now();
-      if (now - lastLiveCheckAt > 20000) {
+      if (now - lastLiveCheckAt > 45000) { // patched: periyodik live check 20→45sn
         const live = await checkCurrentLive();
+        // v1.3.172: video sağlıklıyken tek false yeterli değil — Kick API ara sıra false pozitif
+        // döndürüyor (data:null veya geçici 2xx+boş). 10 saniye bekleyip tekrar sor.
+        // v1.3.176: bekleme 10→25sn (CDN hiccup 10sn aşabilir); her adımda isVideoHealthy() kısa-devre
         if (live === false) {
-          setStatus('Yayın bitti · geçiliyor…');
-          consecutiveBad = BAD_NEED;
-          goNextLive('api-offline');
-          return;
+          // İlk false: video hâlâ akıyorsa API false positive — geçme, sıfırla
+          if (isVideoHealthy()) {
+            consecutiveBad = 0;
+            setStatus('İzleniyor: ' + (state.slug || '?') + ' · api-fp');
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 40000)); // patched: false-positive bekleme 25→40sn
+          // Bu sürede kanal değiştiyse çık
+          if (currentSlug() !== state.slug) return;
+          // Bekleme sonrası video düzelmiş olabilir
+          if (isVideoHealthy()) {
+            consecutiveBad = 0;
+            setStatus('İzleniyor: ' + (state.slug || '?'));
+            return;
+          }
+          const live2 = await isSlugLive(state.slug);
+          if (live2 === false && !isVideoHealthy()) {
+            setStatus('Yayın bitti · geçiliyor…');
+            consecutiveBad = BAD_NEED;
+            goNextLive('api-offline');
+            return;
+          }
         }
       }
       consecutiveBad = 0;
@@ -868,6 +1117,14 @@
         goNextLive('api-offline');
         return;
       }
+      // v1.3.173: API belirsiz (null/data:null) + video uzun süredir yok → yine de geç
+      // Gerçekten canlı kanallar video üretir; uzun süre yok = offline
+      const videoGoneSince = lastVideoProgressAt ? Date.now() - lastVideoProgressAt : (channelArrivedAt ? Date.now() - channelArrivedAt : 0);
+      if (live === null && videoGoneSince > 60000 && pageSaysOffline()) {
+        setStatus('Çevrimdışı (api-belirsiz) · geçiliyor…');
+        goNextLive('api-offline');
+        return;
+      }
     }
 
     setStatus(
@@ -876,12 +1133,119 @@
     console.log('[KC] bad tick', consecutiveBad, state);
 
     if (consecutiveBad >= BAD_NEED) {
+      const vNow = getVideo();
+      const emptyDead =
+        !!vNow &&
+        (vNow.readyState || 0) <= 1 &&
+        !(vNow.buffered && vNow.buffered.length) &&
+        (Number(vNow.currentTime) || 0) < 0.5;
+      const frozenMs = lastVideoProgressAt
+        ? Date.now() - lastVideoProgressAt
+        : vNow && vNow.dataset && vNow.dataset.kcSeenAt
+          ? Date.now() - Number(vNow.dataset.kcSeenAt)
+          : 0;
+
+      // v1.3.162: EMPTY değilse drops sahipliğine saygı; EMPTY ise engelleme
       try {
-        if (KC.settings?.drops_enabled && typeof KC.dropsShouldControl === 'function' && KC.dropsShouldControl()) {
+        if (
+          !emptyDead &&
+          frozenMs < 60000 &&
+          KC.settings?.drops_enabled &&
+          typeof KC.dropsShouldControl === 'function' &&
+          KC.dropsShouldControl()
+        ) {
           consecutiveBad = 0;
           return;
         }
       } catch (_) {}
+
+      const liveNow = await checkCurrentLive();
+
+      if (liveNow !== true && frozenMs >= 90000) {
+        console.log('[KC] video ' + Math.round(frozenMs / 1000) + 's donuk, API canlı demiyor → geçiliyor', state.slug, liveNow);
+        goNextLive('offline');
+        return;
+      }
+
+      // v1.3.168: kanalda minimum kalış — her 55 sn geçiş ölüm döngüsü (EMPTY player hiç yüklenmeden)
+      const onChannelMs = Date.now() - (channelArrivedAt || Date.now());
+      const MIN_DWELL_MS = 300000; // patched: 2dk → 5dk — kanalda minimum kalış
+
+      // EMPTY: önce 160p kapat + soft reload (bir kez), sonra bekle, en son geç
+      if (emptyDead && frozenMs >= 60000) { // v1.3.187: 45→60sn
+        // 160p açıksa ve player EMPTY → kalite kapatıp yenile (m3u8/worker kırığı)
+        if (KC.settings?.quality_160 && !emptyReloadTried) {
+          emptyReloadTried = true;
+          console.log('[KC] EMPTY + 160p → 160p kapatılıp soft reload', state.slug);
+          try {
+            if (typeof KC.saveSetting === 'function') KC.saveSetting('quality_160', false);
+            else if (KC.settings) KC.settings.quality_160 = false;
+            try { localStorage.removeItem('kc_q160_on'); localStorage.setItem('kc_q160_off', '1'); } catch (_) {}
+            try { sessionStorage.setItem('kc_empty_reload', '1'); } catch (_) {}
+            setTimeout(() => { try { location.reload(); } catch (_) {} }, 500);
+            consecutiveBad = 0;
+            return;
+          } catch (_) {}
+        }
+        if (!emptyReloadTried && onChannelMs < MIN_DWELL_MS) {
+          emptyReloadTried = true;
+          console.log('[KC] EMPTY player ' + Math.round(frozenMs / 1000) + 's → soft reload (kanalda kal)', state.slug);
+          try { sessionStorage.setItem('kc_empty_reload', '1'); } catch (_) {}
+          setTimeout(() => { try { location.reload(); } catch (_) {} }, 400);
+          consecutiveBad = 0;
+          return;
+        }
+        if (onChannelMs < MIN_DWELL_MS) {
+          console.log('[KC] EMPTY ama min dwell (' + Math.round(onChannelMs/1000) + 's/' + (MIN_DWELL_MS/1000) + 's) — kalınıyor', state.slug);
+          consecutiveBad = Math.max(0, BAD_NEED - 1);
+          setStatus('İzleniyor: ' + (state.slug || '?') + ' · yükleniyor…');
+          return;
+        }
+        console.log('[KC] EMPTY player ' + Math.round(frozenMs / 1000) + 's + dwell OK → kanal değiştir', state.slug, liveNow);
+        try {
+          if (KC.settings?.drops_enabled && typeof KC.forceDropSwitch === 'function') {
+            if (await stayBecauseLive('player-stuck')) { consecutiveBad = 0; return; }
+            KC.forceDropSwitch();
+            consecutiveBad = 0;
+            return;
+          }
+        } catch (_) {}
+        goNextLive('player-empty');
+        return;
+      }
+
+      // Takılı kare: min dwell dolmadan geçme; API canlıysa daha sabırlı
+      const stuckNeed = liveNow === true ? 120000 : 100000;
+      if (
+        frozenMs >= stuckNeed &&
+        onChannelMs >= MIN_DWELL_MS &&
+        (state.reason === 'video-takili' || state.reason === 'video-durdu' || state.reason === 'video-yok')
+      ) {
+        console.log('[KC] video ' + Math.round(frozenMs / 1000) + 's takılı → kanal değiştir', state.slug, state.reason);
+        try {
+          if (KC.settings?.drops_enabled && typeof KC.forceDropSwitch === 'function') {
+            if (await stayBecauseLive('player-stuck')) { consecutiveBad = 0; return; }
+            KC.forceDropSwitch();
+            consecutiveBad = 0;
+            return;
+          }
+        } catch (_) {}
+        goNextLive('player-stuck');
+        return;
+      }
+
+      // API canlı veya belirsiz / henüz dwell dolmadı → kal
+      if (
+        onChannelMs < MIN_DWELL_MS ||
+        frozenMs < stuckNeed ||
+        liveNow === true ||
+        (liveNow === null && state.reason !== 'video-yok' && !emptyDead)
+      ) {
+        console.log('[KC] bad ticks but staying', state.slug, state.reason, liveNow, 'frozen=' + Math.round(frozenMs / 1000) + 's dwell=' + Math.round(onChannelMs/1000) + 's');
+        consecutiveBad = Math.max(0, BAD_NEED - 1);
+        setStatus('İzleniyor: ' + (state.slug || '?') + (emptyDead ? ' · yükleniyor…' : ' · takılma, yayın canlı'));
+        return;
+      }
       goNextLive(state.reason);
     }
   }
@@ -904,13 +1268,25 @@
       tickBot();
     }, TICK_MS);
     setTimeout(tickAntiStuck, 800);
-    setTimeout(tickBot, 2000);
+    setTimeout(tickBot, 1500);
     setStatus('Başladı…');
     console.log('[KC] Level bot started', {
       level_bot: !!KC.settings?.level_bot,
-      anti_stuck: !!KC.settings?.anti_stuck
+      anti_stuck: !!KC.settings?.anti_stuck,
+      slug: currentSlug() || '(home)'
     });
     try { forceVisible(); } catch (_) {}
+    // v1.3.175: kick.com ana sayfadayken açılır açılmaz canlıya geç
+    if (KC.settings?.level_bot && !currentSlug()) {
+      setTimeout(() => {
+        try {
+          if (!KC.settings?.level_bot) return;
+          if (currentSlug()) return;
+          switchCooldownUntil = 0;
+          goNextLive('boot-home');
+        } catch (_) {}
+      }, 1200);
+    }
   }
 
   function stop() {
@@ -926,6 +1302,7 @@
   /** API: mevcut kanal hâlâ canlı mı? (önbellekli ~12 sn). true/false/null */
   KC.checkCurrentLive = checkCurrentLive;
   KC.isSlugLive = isSlugLive;
+  KC.stayBecauseLive = stayBecauseLive;
   KC._goNextLive = (reason) => {
     switchCooldownUntil = 0;
     consecutiveBad = 0;
@@ -1068,11 +1445,10 @@
 
   setInterval(() => {
     try {
-      if (KC.settings?.level_bot || KC.settings?.anti_stuck || KC.settings?.drops_enabled) {
-        refreshCombinedHud();
-      }
+      if (document.hidden || (KC.freezeWatch && KC.freezeWatch.reallyBackground && KC.freezeWatch.reallyBackground())) return;
+      if (document.getElementById('kc-drops-hud')) refreshCombinedHud();
     } catch (_) {}
-  }, 3000);
+  }, 1200); // v1.3.121: 2.5→1.2 sn — bilgi hızlı; DOM aynıysa yazılmaz
 
   KC.on('bot:status', () => {
     try {
@@ -1098,4 +1474,26 @@
     if (on || KC.settings.level_bot) start();
     else stop();
   });
+
+  /** MAIN world visibility spoof (page-hook) — v1.3.143: sadece drops/level farm açıkken.
+   *  bg_watch tek başına event engeli açmıyor (site donuyordu). */
+  function syncBgWatchToPage() {
+    try {
+      const on = !!(
+        KC.settings?.drops_enabled ||
+        KC.settings?.level_bot ||
+        KC.settings?.aggressive_presence
+      );
+      window.postMessage({ source: 'kickcontrol-bgwatch', enabled: on }, '*');
+    } catch (_) {}
+  }
+  try {
+    KC.settingsReady.then(() => {
+      syncBgWatchToPage();
+      ['bg_watch', 'drops_enabled', 'level_bot', 'anti_stuck', 'aggressive_presence'].forEach((k) => {
+        try { KC.on('setting:' + k, syncBgWatchToPage); } catch (_) {}
+      });
+    });
+  } catch (_) {}
+
 })();
